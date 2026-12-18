@@ -74,8 +74,7 @@ phone; and a cancelled RSVP could still be resized.
 ## 1. Invite link resolves
 
 `convex/events.ts` mints an immutable slug at creation and prints
-`https://mixandgreet.com/i/<slug>`. Both hosts in the repo rewrite it:
-`vercel.json` has `/i/:key -> /rsvp?event=:key`, and `_redirects` has
+`https://mixandgreet.com/i/<slug>`. Netlify rewrites it through `_redirects`:
 `/i/* /rsvp.html?event=:splat 200`. `rsvp.html` also reads the key straight off
 `location.pathname` as a fallback, so the link survives a host with no rewrite
 at all.

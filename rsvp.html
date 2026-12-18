@@ -1073,7 +1073,7 @@ const API = 'https://good-labrador-980.convex.site';
 
 const qs = new URLSearchParams(location.search);
 // The invite link carries either the minted slug or the Convex document id.
-// /i/<key> is rewritten to ?event=<key> at the edge (vercel.json).
+// /i/<key> is rewritten to ?event=<key> at the edge (Netlify _redirects).
 // The invite key arrives one of two ways:
 //   /rsvp?event=<key>  — the raw form the back office links to
 //   /i/<key>           — the pretty form that gets texted around

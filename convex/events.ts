@@ -31,12 +31,7 @@ import { v } from "convex/values";
 // this account before, which for this rule means every invite link in
 // circulation 404s with nothing in the build log to say why.
 //
-// `vercel.json` is also still tracked and declares the same rewrite. It is
-// inert: Netlify never reads it. Left in place rather than deleted so a future
-// move back is a config choice rather than an archaeology exercise, but it is
-// NOT the file to edit — an earlier version of this comment named it as the
-// only one that mattered, which was true for exactly as long as the site was on
-// Vercel and is a good way to spend an afternoon editing a file nothing reads.
+// The site is Netlify only; `_redirects` is the one file that owns this rule.
 //
 // Links minted before this change pointed straight at `/rsvp?event=<key>` and
 // still work: same reader, no rewrite needed.
