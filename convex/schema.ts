@@ -441,16 +441,20 @@ export default defineSchema({
     .index("by_status", ["status"])
     .index("by_email", ["email"]),
 
-  // Admin sessions: password is exchanged once for a short-lived token.
+  // RETIRED 2026-12: the back office signs in with Clerk now and nothing reads
+  // or writes this table. The definition stays only so a push does not trip on
+  // rows left from the old password sessions; drop it once the table is empty.
   adminSessions: defineTable({
     token: v.string(),
     expiresAt: v.number(),
   })
     .index("by_token", ["token"]),
 
-  // Failed-login counters for /api/admin/login. One shared ADMIN_PASSWORD guards
-  // every invite-link mutation and *.convex.site is a public origin, so without
-  // this the login route is an unlimited guessing oracle.
+  // Failed-login counters for the one remaining password gate,
+  // POST /api/brand/gate (BRAND_PASSWORD, keys prefixed "brand:"). The old
+  // /api/admin/login route is gone (the back office uses Clerk); its old
+  // "ip:..." / "global" rows simply age out. *.convex.site is a public origin,
+  // so without this the gate is an unlimited guessing oracle.
   //
   // Two kinds of row, same shape, told apart by `key`:
   //   "ip:<x-forwarded-for>" — per-caller, the tight budget

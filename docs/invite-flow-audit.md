@@ -429,6 +429,9 @@ before a real night.
    `good-labrador-980` shows `UNSUB_SECRET`, `RESEND_API_KEY`, `EMAIL_FROM`,
    `ADMIN_PASSWORD`, `SITE_ORIGIN`, `INVITE_ORIGIN`, `RESEND_WEBHOOK_SECRET` and
    all five `PASS_*` values set. Nothing had to be added.
+   *(Superseded 2026-12: the back office signs in with Clerk now. `ADMIN_PASSWORD`
+   is replaced by `ADMIN_EMAILS` + `CLERK_JWT_ISSUER_DOMAIN`; see
+   `docs/clerk-admin-auth.md`.)*
 2. **The Apple Wallet certificate works.** `/api/pass` on production returns a
    222 KB `application/vnd.apple.pkpass`, not the 503 fallback. Unzipped: an
    `eventTicket` with background art at 1x/2x/3x, `preferredStyleSchemes` absent,

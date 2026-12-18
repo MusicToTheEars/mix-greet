@@ -81,15 +81,17 @@ if (secretFile) {
   check("suppressed email can still RSVP", r.status === 200 && r.body?.ok, JSON.stringify(r.body));
 }
 
-// 8. Admin: login, guest list, CSV
-const adminPass = process.env.ADMIN_PASSWORD;
-if (adminPass) {
-  const login = await post("/api/admin/login", { password: adminPass });
-  check("admin login", login.status === 200 && !!login.body?.token);
-  const tok = login.body?.token;
+// 8. Admin: Clerk sign-in, guest list, CSV
+const { adminBearer } = await import("./admin-bearer.mjs");
+const tok = process.env.ADMIN_JWT || process.env.CLERK_SECRET_KEY
+  ? await adminBearer().catch((e) => (console.log(`FAIL  admin sign-in: ${e.message}`), ""))
+  : "";
+if (tok) {
+  const who = await fetch(`${API}/api/admin/whoami`, { headers: { authorization: `Bearer ${tok}` } });
+  check("admin sign-in accepted", who.status === 200);
 
   const list = await fetch(`${API}/api/admin/rsvps?eventId=${eventId}`, {
-    headers: { "x-admin-token": tok },
+    headers: { authorization: `Bearer ${tok}` },
   });
   const listBody = await list.json().catch(() => null);
   const rows = listBody?.rsvps ?? [];
@@ -102,7 +104,7 @@ if (adminPass) {
   check("dedupe updated guests to 3", alice?.guests === 3 && alice?.name === "Alice T");
 
   const csv = await fetch(`${API}/api/admin/rsvps.csv?eventId=${eventId}`, {
-    headers: { "x-admin-token": tok },
+    headers: { authorization: `Bearer ${tok}` },
   });
   const csvText = await csv.text();
   check(
@@ -116,7 +118,7 @@ if (adminPass) {
   const noTok = await fetch(`${API}/api/admin/rsvps?eventId=${eventId}`);
   check("guest list without token 401", noTok.status === 401);
 } else {
-  console.log("SKIP  admin checks (set ADMIN_PASSWORD env var to include them)");
+  console.log("SKIP  admin checks (set ADMIN_JWT, or CLERK_SECRET_KEY + ADMIN_TOKEN_EMAIL)");
 }
 
 // 9. Unsigned webhook is rejected

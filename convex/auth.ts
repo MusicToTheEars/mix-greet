@@ -1,7 +1,19 @@
-import { internalMutation, internalQuery } from "./_generated/server";
-import { v } from "convex/values";
-
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+// Who may do what on this deployment.
+//
+// Two gates, deliberately different:
+//
+//   Back office (admin.html, crm.html, checkin.html, partnerships.html):
+//   Clerk sign-in by emailed code. The pages send the Clerk session JWT
+//   (template "convex") as `Authorization: Bearer ...`, Convex verifies it
+//   against convex/auth.config.ts, and requireAdmin() below then checks the
+//   signed-in email against ADMIN_EMAILS. Being signed in to Clerk is not
+//   enough on its own: the allowlist is the authorisation, Clerk is only the
+//   identity.
+//
+//   /brand-interest: a shared BRAND_PASSWORD, unchanged. That questionnaire is
+//   emailed to outside brand partners who have no account here, so there is no
+//   identity to check. Its token only opens POST /api/brand-interest and is
+//   worthless at every /api/admin/* route.
 
 // Constant-time string comparison to avoid leaking the password via timing.
 function timingSafeEqual(a: string, b: string): boolean {
@@ -13,65 +25,54 @@ function timingSafeEqual(a: string, b: string): boolean {
   return mismatch === 0;
 }
 
-// Validate a password against the server-side secret. No default fallback:
-// if ADMIN_PASSWORD is unset, access is denied.
-export function checkPassword(password: string): boolean {
-  const expected = process.env.ADMIN_PASSWORD;
-  if (!expected) return false;
-  return timingSafeEqual(password, expected);
-}
-
-// The second password on this deployment, and the only other one. It guards
-// /brand-interest, which is handed out to brands rather than kept by the
-// operator, so it is a different secret checked the same constant-time way.
-// No default fallback, for the same reason as above: unset means closed.
+// The brand questionnaire's shared secret. No default fallback: if
+// BRAND_PASSWORD is unset, access is denied.
 export function checkBrandPassword(password: string): boolean {
   const expected = process.env.BRAND_PASSWORD;
   if (!expected) return false;
   return timingSafeEqual(password, expected);
 }
 
-// Create a session row from a token minted by the caller (the login
-// httpAction, which runs in an action context). Returns the expiry.
-export const createSession = internalMutation({
-  args: { token: v.string(), now: v.number() },
-  handler: async (ctx, { token, now }) => {
-    const expiresAt = now + SESSION_TTL_MS;
-    await ctx.db.insert("adminSessions", { token, expiresAt });
-    return { expiresAt };
-  },
-});
+// ADMIN_EMAILS: comma-separated, case-insensitive, whitespace trimmed.
+// Documented default: "scetch@academix.la,lawrenceberment@gmail.com".
+// Unset or empty means nobody is an admin (fail closed).
+export function adminEmails(): Set<string> {
+  return new Set(
+    String(process.env.ADMIN_EMAILS ?? "")
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
 
-// Returns true when the token exists and has not expired. Also opportunistically
-// deletes the row when expired so the table does not grow without bound.
-export const validateToken = internalQuery({
-  args: { token: v.string(), now: v.number() },
-  handler: async (ctx, { token, now }) => {
-    if (!token) return false;
-    const session = await ctx.db
-      .query("adminSessions")
-      .withIndex("by_token", (q) => q.eq("token", token))
-      .unique();
-    if (!session) return false;
-    return session.expiresAt > now;
-  },
-});
+export type AdminCheck =
+  | { ok: true; email: string }
+  | { ok: false; status: 401 | 403; error: string };
 
-// Housekeeping: drop expired sessions (wired to a cron later if desired).
-export const purgeExpiredSessions = internalMutation({
-  args: { now: v.number() },
-  handler: async (ctx, { now }) => {
-    const expired = await ctx.db
-      .query("adminSessions")
-      .withIndex("by_token")
-      .collect();
-    let removed = 0;
-    for (const s of expired) {
-      if (s.expiresAt <= now) {
-        await ctx.db.delete(s._id);
-        removed++;
-      }
-    }
-    return { removed };
-  },
-});
+// The one admin gate. Works in any ctx that has `auth` (httpAction, query,
+// mutation, action). 401 = no valid Clerk token; 403 = signed in, but the
+// account's verified email is not on ADMIN_EMAILS.
+export async function requireAdmin(ctx: {
+  auth: { getUserIdentity: () => Promise<any> };
+}): Promise<AdminCheck> {
+  // An expired, forged or wrong-audience token makes getUserIdentity() throw;
+  // that is a 401 like no token at all, not a 500.
+  let identity: any = null;
+  try {
+    identity = await ctx.auth.getUserIdentity();
+  } catch {
+    identity = null;
+  }
+  if (!identity) return { ok: false, status: 401, error: "unauthorized" };
+  const email = String(identity.email ?? "").trim().toLowerCase();
+  // The "convex" JWT template carries the PRIMARY email address and whether it
+  // is verified. An unverified primary address never passes, even if listed.
+  const verified = identity.emailVerified === true || identity.emailVerified === "true";
+  if (!email || !verified) {
+    return { ok: false, status: 403, error: "This account is not authorized" };
+  }
+  if (!adminEmails().has(email)) {
+    return { ok: false, status: 403, error: "This account is not authorized" };
+  }
+  return { ok: true, email };
+}

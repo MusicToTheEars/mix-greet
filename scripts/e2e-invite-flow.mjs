@@ -12,7 +12,7 @@
  *
  * Run it with scripts/e2e-invite-flow.sh, which brings up a throwaway local
  * Convex deployment first. Pointing it at a real deployment by hand is
- * possible (API=... ADMIN_PASSWORD=... node scripts/e2e-invite-flow.mjs) but it
+ * possible (API=... ADMIN_JWT=... node scripts/e2e-invite-flow.mjs) but it
  * writes events and RSVPs, so never aim it at production.
  */
 
@@ -21,9 +21,9 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
+import { adminBearer } from "./admin-bearer.mjs";
 
 const API = process.env.API || "http://127.0.0.1:3211";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "e2e-door-pass";
 // The QR decoders are resolved from wherever the runner installed them, so this
 // repo does not need its own node_modules to be testable.
 const require = createRequire(
@@ -69,8 +69,9 @@ const jsonPost = (path, body, headers = {}) =>
   });
 
 let TOKEN = "";
-const adminPost = (path, body) => jsonPost(path, body, { "x-admin-token": TOKEN });
-const adminGet = (path) => req(path, { headers: { "x-admin-token": TOKEN } });
+const bearer = () => ({ authorization: `Bearer ${TOKEN}` });
+const adminPost = (path, body) => jsonPost(path, body, bearer());
+const adminGet = (path) => req(path, { headers: bearer() });
 
 // ---------------------------------------------------------------- QR decode
 // Decoded from the real pixels, twice where possible: jsQR always (pure JS, so
@@ -101,14 +102,22 @@ const mail = (who) => `${who}.${stamp}@example.test`;
 
 async function main() {
   step("0. door staff sign in");
-  const login = await jsonPost("/api/admin/login", { password: ADMIN_PASSWORD });
-  if (!check("admin login returns a session token", login.status === 200 && !!login.body?.token, JSON.stringify(login.body))) {
+  // Clerk session JWT for an address on ADMIN_EMAILS (scripts/admin-bearer.mjs).
+  TOKEN = await adminBearer().catch((e) => { throw new Error(`cannot mint an admin token: ${e.message}`); });
+  const whoami = await adminGet("/api/admin/whoami");
+  if (!check("allowlisted Clerk admin is accepted", whoami.status === 200, JSON.stringify(whoami.body))) {
     throw new Error("cannot continue without an admin session");
   }
-  TOKEN = login.body.token;
 
-  const badLogin = await jsonPost("/api/admin/login", { password: "not-the-password" });
-  check("wrong password is refused", badLogin.status === 401);
+  const anon = await jsonPost("/api/events", { action: "list" });
+  check("no sign-in is refused (401)", anon.status === 401);
+  const forged = await jsonPost("/api/events", { action: "list" }, { authorization: "Bearer not.a.jwt" });
+  check("a forged token is refused (401)", forged.status === 401, `status ${forged.status}`);
+  if (process.env.E2E_OUTSIDER_EMAIL) {
+    const outsider = await adminBearer({ email: process.env.E2E_OUTSIDER_EMAIL });
+    const out = await jsonPost("/api/events", { action: "list" }, { authorization: `Bearer ${outsider}` });
+    check("signed-in but not on ADMIN_EMAILS is refused (403)", out.status === 403);
+  }
 
   step("1. seed the event a host would create");
   const mkEvent = async (event) => {
@@ -280,7 +289,7 @@ async function main() {
   step("13. the numbers a host reads at the end of the night");
   const door2 = await adminGet(`/api/admin/door?eventId=${ev.slug}`);
   check("expected heads still counts the people already through", (door2.body?.expected ?? -1) >= (door2.body?.checkedIn ?? 0), JSON.stringify(door2.body));
-  const csv = await fetch(`${API}/api/admin/rsvps.csv?eventId=${ev.slug}`, { headers: { "x-admin-token": TOKEN } });
+  const csv = await fetch(`${API}/api/admin/rsvps.csv?eventId=${ev.slug}`, { headers: bearer() });
   const csvText = await csv.text();
   check("CSV export includes attendance", csv.status === 200 && /checkedInAt/i.test(csvText.split("\r\n")[0]), csvText.split("\r\n")[0]);
 
@@ -351,7 +360,7 @@ async function main() {
     JSON.stringify({ atRsvp: solo.body?.status, afterUndo: soloRow }),
   );
   check("undo clears the arrival time", soloRow?.checkedInAt === "", JSON.stringify(soloRow?.checkedInAt));
-  const csv2 = await (await fetch(`${API}/api/admin/rsvps.csv?eventId=${ev.slug}`, { headers: { "x-admin-token": TOKEN } })).text();
+  const csv2 = await (await fetch(`${API}/api/admin/rsvps.csv?eventId=${ev.slug}`, { headers: bearer() })).text();
   const soloLine = csv2.split("\r\n").find((l) => l.includes("Solo Sam")) || "";
   check("and the CSV shows no arrival for them either", /,""\s*$/.test(soloLine), soloLine);
 
@@ -495,7 +504,7 @@ async function main() {
   step("25. a spreadsheet formula in a guest name cannot execute");
   const nasty = await mkEvent({ title: `E2E CSV ${stamp}`, date: "2099-06-06", rsvpMode: "hosted" });
   await jsonPost("/api/rsvp", { eventId: nasty.slug, name: `=cmd|' /C calc'!A1`, email: mail("csv"), guests: 1, notes: 'has "quotes", commas' });
-  const nastyCsv = await (await fetch(`${API}/api/admin/rsvps.csv?eventId=${nasty.slug}`, { headers: { "x-admin-token": TOKEN } })).text();
+  const nastyCsv = await (await fetch(`${API}/api/admin/rsvps.csv?eventId=${nasty.slug}`, { headers: bearer() })).text();
   check("a formula cell is neutralised", nastyCsv.includes(`"'=cmd`), nastyCsv.split("\r\n")[1]);
   check("an embedded quote is doubled", nastyCsv.includes('""quotes""'), nastyCsv.split("\r\n")[1]);
 
@@ -520,7 +529,7 @@ async function main() {
     filled.invitedBy === person.invitedBy,
     JSON.stringify(filled));
 
-  const fieldsCsv = await (await fetch(`${API}/api/admin/rsvps.csv?eventId=${who.slug}`, { headers: { "x-admin-token": TOKEN } })).text();
+  const fieldsCsv = await (await fetch(`${API}/api/admin/rsvps.csv?eventId=${who.slug}`, { headers: bearer() })).text();
   const [csvHead, csvRow] = fieldsCsv.split("\r\n");
   const cols = csvHead.split(",");
   // Position, not presence: a header that lists a column the row does not fill

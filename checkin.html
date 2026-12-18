@@ -179,13 +179,9 @@ body{background:var(--bg);color:var(--ink);overscroll-behavior:none}
 
 <!-- 1. door staff sign in -->
 <main class="wrap narrow" id="gateWrap">
-  <div class="panel accent" id="gate" style="margin-top:12vh">
-    <h2>Door access</h2>
-    <label for="pass">Password</label>
-    <input type="password" id="pass" autocomplete="current-password">
-    <button class="btn" id="enter" type="button">Continue</button>
-    <p class="msg err" id="gate-msg" hidden>Wrong password.</p>
-  </div>
+  <!-- Filled by /admin-auth.js: Clerk email-code sign-in, or "not authorized". -->
+  <div class="panel accent" id="gate" style="margin-top:12vh"></div>
+  <p class="msg err" id="gate-msg" hidden></p>
 </main>
 
 <!-- 2. pick the event, start -->
@@ -269,33 +265,28 @@ body{background:var(--bg);color:var(--ink);overscroll-behavior:none}
 <div id="relock">
   <div class="inner">
     <div class="panel accent">
-      <h2>Session expired</h2>
-      <p class="msg">The door password again, and the queue carries on where it stopped. Nothing
-        scanned has been lost.</p>
-      <label for="r-pass">Password</label>
-      <input type="password" id="r-pass" autocomplete="current-password">
-      <button class="btn" id="r-go" type="button">Back to the door</button>
-      <p class="msg err" id="r-msg" hidden></p>
+      <h2>Signed out</h2>
+      <p class="msg">Sign in again with the code we email you, and the queue carries on where it
+        stopped. Nothing scanned has been lost.</p>
+      <div id="r-signin"></div>
     </div>
   </div>
 </div>
 
+<script src="/admin-auth.js"></script>
 <script>
 const API = 'https://good-labrador-980.convex.site';
 const $ = id => document.getElementById(id);
 
-/* The token used to live in sessionStorage, which an iPad throws away the
-   moment the tab is closed and which a browser is free to drop while the screen
-   is asleep. The token is good for twelve hours, which is the length of a door
-   shift, so it belongs in localStorage: reopening the tab in the middle of a
-   queue has to land back on the scanner, not on a password prompt. */
-const TOKEN_KEY = 'mg_token';
+/* Sign-in is Clerk (/admin-auth.js). Its session outlives a closed tab, so
+   reopening the tab in the middle of a queue lands back on the scanner, not on
+   a sign-in. Every call carries the Clerk JWT and Convex checks ADMIN_EMAILS. */
 const QUEUE_KEY = 'mg_queue';   /* scans taken while the door had no signal */
 const EVENT_KEY_STORE = 'mg_event';
 const REPEAT_MS = 4000;         /* how long the same code is treated as one guest */
 
-let TOKEN = localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem('mg_token') || '';
-if (TOKEN) localStorage.setItem(TOKEN_KEY, TOKEN);   // carry a live session over from the old home
+// Old password-era session keys: nothing reads them any more.
+try { localStorage.removeItem('mg_token'); sessionStorage.removeItem('mg_token'); } catch(_) {}
 
 let EVENTS = [], EVENT_ID = '', EVENT_LABEL = '';
 let stream = null, detector = null, wakeLock = null;
@@ -316,78 +307,49 @@ let REVIEW = [];       // queued scans the server refused once it could finally 
 let syncing = false, hadQueue = false, chipTimer = null;
 
 /* ---------- sign in ----------
-   One function mints the token, because the door asks for the password in two
-   places: at the start of the night, and again if the session runs out while
-   the scanner is live. */
-async function requestToken(pw){
-  try {
-    const r = await fetch(API + '/api/admin/login', {
-      method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({ password: pw })
-    });
-    if (!r.ok) return { msg: r.status === 429 ? 'Too many attempts. Wait a few minutes.' : 'Wrong password.' };
-    const t = (await r.json().catch(() => ({}))).token;
-    if (!t) return { msg: 'The door service did not hand back a session.' };
-    TOKEN = t;
-    localStorage.setItem(TOKEN_KEY, TOKEN);
-    return { ok: true };
-  } catch(_) { return { msg: 'Could not reach the door service.' }; }
-}
-
-async function gateSubmit(){
-  const m = $('gate-msg'), btn = $('enter');
-  m.hidden = true; btn.disabled = true;
-  const res = await requestToken($('pass').value);
-  btn.disabled = false;
-  if (!res.ok) { m.textContent = res.msg; m.hidden = false; return; }
-  $('pass').value = '';
-  toSetup();
-  syncQueue();
-}
-$('enter').addEventListener('click', gateSubmit);
-$('pass').addEventListener('keydown', e => { if (e.key === 'Enter') gateSubmit(); });
-
+   The door asks for a sign-in in two places: at the start of the night (the
+   gate), and over the top of a live scanner if the session is lost (#relock),
+   so the camera and the offline queue keep their place. /admin-auth.js picks
+   the slot through signInSlot() below. */
 function toGate(msg){
+  $('relock').classList.remove('on');
   $('setup').classList.add('hidden');
   $('gateWrap').classList.remove('hidden');
   if (msg) { $('gate-msg').textContent = msg; $('gate-msg').hidden = false; }
 }
 
-/* A 401 used to call location.reload(), which threw away the camera and, far
-   worse, every scan still sitting in the offline queue. Only the session
-   expired, so only the session is asked for again, over the top of a door that
-   otherwise keeps its place. */
 function relock(){
-  $('r-msg').hidden = true;
   $('relock').classList.add('on');
-  setTimeout(() => { try { $('r-pass').focus(); } catch(_) {} }, 60);
 }
-async function relockSubmit(){
-  const m = $('r-msg'), btn = $('r-go');
-  m.hidden = true; btn.disabled = true;
-  const res = await requestToken($('r-pass').value);
-  btn.disabled = false;
-  if (!res.ok) { m.textContent = res.msg; m.hidden = false; return; }
-  $('r-pass').value = '';
-  $('relock').classList.remove('on');
-  if ($('manual').classList.contains('on')) { try { $('m-code').focus(); } catch(_) {} } else grab();
+
+function unlocked(){
+  $('gate-msg').hidden = true;
+  if ($('relock').classList.contains('on')) {
+    $('relock').classList.remove('on');
+    if ($('manual').classList.contains('on')) { try { $('m-code').focus(); } catch(_) {} } else grab();
+  } else {
+    toSetup();
+  }
   syncQueue();
 }
-$('r-go').addEventListener('click', relockSubmit);
-$('r-pass').addEventListener('keydown', e => { if (e.key === 'Enter') relockSubmit(); });
 
+function locked(state){
+  // Only a lost session goes over the top of the scanner. "Not authorized" and
+  // errors are shown on the gate itself.
+  if (scanning && state === 'signed-out') relock(); else toGate();
+}
+
+// A 401/403 from the API: let /admin-auth.js re-check with the server, which
+// lands on relock() or the gate through locked().
 function onAuthExpired(){
-  TOKEN = '';
-  localStorage.removeItem(TOKEN_KEY);
-  sessionStorage.removeItem('mg_token');
-  if (scanning) relock(); else toGate('That session ran out. Sign in again.');
+  MGAuth.recheck();
 }
 
 async function api(path, opts){
   const r = await fetch(API + path, Object.assign({
-    headers: { 'content-type':'application/json', 'x-admin-token': TOKEN }
+    headers: await MGAuth.headers({ 'content-type':'application/json' })
   }, opts || {}));
-  if (r.status === 401) { const e = new Error('auth'); e.auth = true; throw e; }
+  if (r.status === 401 || r.status === 403) { const e = new Error('auth'); e.auth = true; throw e; }
   // A 404 or a 400 still carries a readable { error }, so only a body that is
   // not JSON at all is a surprise, and that is reported rather than swallowed.
   return r.json().catch(() => ({ error: 'unreadable reply' }));
@@ -1060,7 +1022,7 @@ function reasonFor(r){
 }
 
 async function syncQueue(){
-  if (syncing || !QUEUE.length || !TOKEN) return;
+  if (syncing || !QUEUE.length || MGAuth.state !== 'admin') return;
   syncing = true;
   try {
     while (QUEUE.length) {
@@ -1068,7 +1030,7 @@ async function syncQueue(){
       let r;
       try { r = await post(item.code, item.eventId, false); }
       catch(e) {
-        if (e && e.auth) { onAuthExpired(); return; }   // keep the queue, ask for the password
+        if (e && e.auth) { onAuthExpired(); return; }   // keep the queue, ask for a sign-in
         return;                                        // still no signal, try again later
       }
       QUEUE.shift();
@@ -1104,7 +1066,14 @@ setInterval(() => { if (QUEUE.length && navigator.onLine !== false) syncQueue();
 
 /* ---------- boot ---------- */
 paintQueue();
-if (TOKEN) { toSetup(); syncQueue(); }
+MGAuth.init({
+  apiBase: API,
+  gate: $('gate'),
+  title: 'Door access',
+  signInSlot: () => (scanning ? $('r-signin') : null),
+  onAdmin: unlocked,
+  onLocked: locked,
+});
 </script>
 </body>
 </html>

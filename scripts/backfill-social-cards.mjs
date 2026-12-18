@@ -2,9 +2,12 @@
 /**
  * Draw and attach a link-preview card for every event that has not got one.
  *
- *   ADMIN_PASSWORD=... node scripts/backfill-social-cards.mjs
- *   ADMIN_PASSWORD=... node scripts/backfill-social-cards.mjs --force   # redraw all
- *   ADMIN_PASSWORD=... node scripts/backfill-social-cards.mjs --dry-run
+ *   node scripts/backfill-social-cards.mjs
+ *   node scripts/backfill-social-cards.mjs --force   # redraw all
+ *   node scripts/backfill-social-cards.mjs --dry-run
+ *
+ * Signs in as a Clerk admin: set ADMIN_JWT, or CLERK_SECRET_KEY plus
+ * ADMIN_TOKEN_EMAIL (an address on ADMIN_EMAILS). See scripts/admin-bearer.mjs.
  *
  * WHY THIS EXISTS. Cards are drawn by the back office when an operator saves an
  * event, so every event that existed before that shipped has none and still
@@ -26,18 +29,13 @@
  */
 
 import { chromium } from "playwright";
+import { adminBearer } from "./admin-bearer.mjs";
 
 const SITE = process.env.SITE_ORIGIN || "https://mixandgreet.com";
 const API = process.env.CONVEX_SITE || "https://good-labrador-980.convex.site";
-const PASSWORD = process.env.ADMIN_PASSWORD;
 const FORCE = process.argv.includes("--force");
 const DRY = process.argv.includes("--dry-run");
 
-if (!PASSWORD) {
-  console.error("ADMIN_PASSWORD is required.");
-  console.error("  ADMIN_PASSWORD=$(npx convex env get ADMIN_PASSWORD) node scripts/backfill-social-cards.mjs");
-  process.exit(2);
-}
 
 const post = async (path, body, headers = {}) => {
   const r = await fetch(API + path, {
@@ -49,13 +47,14 @@ const post = async (path, body, headers = {}) => {
 };
 
 // --- 1. sign in -------------------------------------------------------------
-const login = await post("/api/admin/login", { password: PASSWORD });
-if (!login.body?.token) {
-  console.error(`login failed (${login.status}):`, JSON.stringify(login.body));
-  process.exit(1);
+let TOKEN;
+try {
+  TOKEN = await adminBearer();
+} catch (e) {
+  console.error(`sign-in failed: ${e.message}`);
+  process.exit(2);
 }
-const TOKEN = login.body.token;
-const admin = (body) => post("/api/events", body, { "x-admin-token": TOKEN });
+const admin = (body) => post("/api/events", body, { authorization: `Bearer ${TOKEN}` });
 
 // --- 2. what needs one ------------------------------------------------------
 const lists = await admin({ action: "list" });

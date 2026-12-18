@@ -395,13 +395,8 @@ body.modal-open{overflow:hidden}
 <main class="wrap light">
   <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
 
-  <div class="panel accent" id="gate">
-    <h2>Team access</h2>
-    <label for="pass">Password</label>
-    <input type="password" id="pass" autocomplete="current-password">
-    <button class="btn" id="enter" type="button">Enter</button>
-    <p class="msg err" id="gate-msg" hidden>Wrong password. Try again.</p>
-  </div>
+  <!-- Filled by /admin-auth.js: Clerk email-code sign-in, or "not authorized". -->
+  <div class="panel accent" id="gate"></div>
 
   <div id="office" hidden>
 
@@ -563,12 +558,12 @@ body.modal-open{overflow:hidden}
   </div>
 </footer>
 
+<script src="/admin-auth.js"></script>
 <script>
-// Convex backend. The password is exchanged once for a 12h session token, so
-// it never travels with ordinary requests.
+// Convex backend. Every admin call carries the Clerk session JWT; Convex checks
+// the signed-in email against ADMIN_EMAILS (see /admin-auth.js).
 const API_BASE = 'https://good-labrador-980.convex.site';
 const EVENTS = API_BASE + '/api/events';
-const LOGIN  = API_BASE + '/api/admin/login';
 const RSVPS  = API_BASE + '/api/admin/rsvps';
 const DOOR   = API_BASE + '/api/admin/door';
 // The one CRM read this page still makes: the interest-tag vocabulary the event
@@ -586,7 +581,6 @@ const el = (tag, cls, text) => {
   return n;
 };
 
-let TOKEN = sessionStorage.getItem('mg_token') || '';
 let editingId = null;
 // The event form's interest tags, held as an array rather than read back off
 // the chips: the chips are a view of this, and a value that only exists in the
@@ -598,10 +592,10 @@ const DEFAULTS = { location: $('f-location').value, parking: $('f-parking').valu
 async function api(body){
   const r = await fetch(EVENTS, {
     method:'POST',
-    headers:{'content-type':'application/json','x-admin-token':TOKEN},
+    headers: await MGAuth.headers({'content-type':'application/json'}),
     body: JSON.stringify(body)
   });
-  if (r.status === 401) { signOut(); throw new Error('auth'); }
+  if (MGAuth.handle(r.status)) throw new Error('auth');
   if (!r.ok) throw new Error((await r.json().catch(()=>({}))).error || 'request failed');
   return r.json();
 }
@@ -610,51 +604,22 @@ async function api(body){
 // by the same token header — which is why the CSV cannot be a plain <a href>
 // and comes back as a blob instead.
 async function apiGet(url, asBlob){
-  const r = await fetch(url, { headers:{'x-admin-token':TOKEN} });
-  if (r.status === 401) { signOut(); throw new Error('auth'); }
+  const r = await fetch(url, { headers: await MGAuth.headers() });
+  if (MGAuth.handle(r.status)) throw new Error('auth');
   if (!r.ok) throw new Error((await r.json().catch(()=>({}))).error || 'request failed');
   return asBlob ? r.blob() : r.json();
 }
 
-function signOut(){
-  TOKEN = '';
-  sessionStorage.removeItem('mg_token');
+// Called by /admin-auth.js whenever the sign-in is lost or refused: take the
+// office off the screen and stop anything polling behind the gate.
+function lockOffice(){
   $('office').hidden = true;
   $('guests-panel').hidden = true;
-  $('gate').hidden = false;
   // The door band polls on a timer. Without this it keeps firing against a
-  // dead token behind the login panel, and every tick signs the operator out
-  // again while they are typing the password back in.
+  // dead session behind the sign-in panel.
   guestsEvent = null;
   stopDoorPoll();
 }
-
-async function tryEnter(password){
-  const gm = $('gate-msg');
-  gm.hidden = true;
-  try {
-    const r = await fetch(LOGIN, {
-      method:'POST',
-      headers:{'content-type':'application/json'},
-      body: JSON.stringify({ password })
-    });
-    if (r.status === 401) { gm.textContent = 'Wrong password. Try again.'; gm.hidden = false; return; }
-    if (!r.ok) throw new Error('unreachable');
-    const { token } = await r.json();
-    TOKEN = token;
-    sessionStorage.setItem('mg_token', token);
-    $('gate').hidden = true;
-    $('office').hidden = false;
-    $('pass').value = '';
-    loadAll();
-  } catch(_) {
-    gm.textContent = 'Could not reach the events service. Try again in a minute.';
-    gm.hidden = false;
-  }
-}
-
-$('enter').addEventListener('click', () => tryEnter($('pass').value));
-$('pass').addEventListener('keydown', e => { if (e.key === 'Enter') tryEnter($('pass').value); });
 
 // --- invite links --------------------------------------------------------------
 // The backend mints a slug at creation and returns the absolute link as
@@ -1555,10 +1520,10 @@ $('guests-csv').addEventListener('click', async e => {
 async function opPost(url, body){
   const r = await fetch(url, {
     method:'POST',
-    headers:{'content-type':'application/json','x-admin-token':TOKEN},
+    headers: await MGAuth.headers({'content-type':'application/json'}),
     body: JSON.stringify(body)
   });
-  if (r.status === 401) { signOut(); throw new Error('auth'); }
+  if (MGAuth.handle(r.status)) throw new Error('auth');
   if (!r.ok) throw new Error((await r.json().catch(()=>({}))).error || 'request failed');
   return r.json();
 }
@@ -1803,7 +1768,13 @@ async function loadAll(){
 }
 
 syncRsvpMode();
-if (TOKEN) { $('gate').hidden = true; $('office').hidden = false; loadAll(); }
+MGAuth.init({
+  apiBase: API_BASE,
+  gate: $('gate'),
+  title: 'Team access',
+  onAdmin: () => { $('office').hidden = false; loadAll(); },
+  onLocked: lockOffice,
+});
 
 /* The drawing itself lives in /social-card.js, loaded in <head>, because
    scripts/backfill-social-cards.mjs draws the identical card for events that

@@ -2,7 +2,7 @@ import { httpRouter } from "convex/server";
 import { httpAction, internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
-import { checkPassword, checkBrandPassword } from "./auth";
+import { checkBrandPassword, requireAdmin } from "./auth";
 import { inviteOrigin } from "./events";
 import { resend } from "./email";
 import { verifyUnsubToken } from "./lib/unsub";
@@ -226,46 +226,25 @@ async function rateLimited(ctx: any, req: Request, route: string): Promise<Respo
   );
 }
 
-// --- Admin login: exchange the shared password for a 12h session token ------
-const login = httpAction(async (ctx, req) => {
-  const now = Date.now();
-  const clientKey = callerKey(req);
-
-  const gate = await ctx.runMutation(internal.http.gateLogin, { clientKey, now });
-  if (!gate.allowed) {
-    return new Response(
-      JSON.stringify({ error: "too many attempts — try again later" }),
-      {
-        status: 429,
-        headers: corsHeaders({ "retry-after": String(gate.retryAfter) }),
-      },
-    );
-  }
-
-  const body = await req.json().catch(() => ({}));
-  const password = req.headers.get("x-admin-pass") || (body as any).password || "";
-  const ok = checkPassword(clean(password, 200));
-  await ctx.runMutation(internal.http.settleLogin, { clientKey, now, ok });
-  if (!ok) {
-    return json({ error: "unauthorized" }, 401);
-  }
-  const token = crypto.randomUUID() + crypto.randomUUID().replace(/-/g, "");
-  const { expiresAt } = await ctx.runMutation(internal.auth.createSession, {
-    token,
-    now: Date.now(),
-  });
-  return json({ ok: true, token, expiresAt });
-});
-
-// Shared admin gate: returns true when the request carries a valid token.
-async function isAdmin(ctx: any, req: Request): Promise<boolean> {
-  const token = clean(req.headers.get("x-admin-token") || "", 200);
-  if (!token) return false;
-  return await ctx.runQuery(internal.auth.validateToken, {
-    token,
-    now: Date.now(),
-  });
+// --- Admin gate: Clerk identity + ADMIN_EMAILS --------------------------------
+// The back-office pages send the Clerk session JWT as `Authorization: Bearer`.
+// Convex verifies it (convex/auth.config.ts); requireAdmin() then checks the
+// verified email against ADMIN_EMAILS. Returns the error Response to send, or
+// null when the caller is an admin. 401 = signed out / bad token, 403 = signed
+// in but not on the allowlist.
+async function adminDenied(ctx: any): Promise<Response | null> {
+  const check = await requireAdmin(ctx);
+  if (check.ok) return null;
+  return json({ error: check.error }, check.status);
 }
+
+// GET /api/admin/whoami: lets a page confirm, server-side, that the signed-in
+// Clerk account is allowlisted before it shows the back office.
+const whoami = httpAction(async (ctx) => {
+  const check = await requireAdmin(ctx);
+  if (!check.ok) return json({ error: check.error }, check.status);
+  return json({ ok: true, email: check.email });
+});
 
 // A public event key: the invite slug, or a raw document id from a link minted
 // before slugs existed. Resolved to a real id before it reaches a mutation.
@@ -291,10 +270,9 @@ const events = httpAction(async (ctx, req) => {
     return json(list);
   }
 
-  // POST: all mutating actions require a valid admin token.
-  if (!(await isAdmin(ctx, req))) {
-    return json({ error: "unauthorized" }, 401);
-  }
+  // POST: all mutating actions require a signed-in, allowlisted admin.
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const body = (await req.json().catch(() => ({}))) as any;
   const action = body.action;
 
@@ -385,8 +363,8 @@ const events = httpAction(async (ctx, req) => {
   return json({ error: "unknown action" }, 400);
 });
 
-http.route({ path: "/api/admin/login", method: "POST", handler: login });
-http.route({ path: "/api/admin/login", method: "OPTIONS", handler: httpAction(async () => preflight()) });
+http.route({ path: "/api/admin/whoami", method: "GET", handler: whoami });
+http.route({ path: "/api/admin/whoami", method: "OPTIONS", handler: httpAction(async () => preflight()) });
 
 http.route({ path: "/api/events", method: "GET", handler: events });
 http.route({ path: "/api/events", method: "POST", handler: events });
@@ -462,11 +440,10 @@ const rsvp = httpAction(async (ctx, req) => {
 http.route({ path: "/api/rsvp", method: "POST", handler: rsvp });
 http.route({ path: "/api/rsvp", method: "OPTIONS", handler: httpAction(async () => preflight()) });
 
-// --- Admin guest list + CSV export (token-gated) -----------------------------
+// --- Admin guest list + CSV export (admin-gated) -----------------------------
 const adminRsvps = httpAction(async (ctx, req) => {
-  if (!(await isAdmin(ctx, req))) {
-    return json({ error: "unauthorized" }, 401);
-  }
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const url = new URL(req.url);
   const data = await ctx.runQuery(internal.rsvps.listForEvent, {
     eventId: await resolveEventKey(ctx, clean(url.searchParams.get("eventId"), 120)),
@@ -640,11 +617,10 @@ http.route({
   handler: httpAction(async () => preflight()),
 });
 
-// --- Admin: brand interest list + CSV export (token-gated) -------------------
+// --- Admin: brand interest list + CSV export (admin-gated) -------------------
 const adminBrandInterest = httpAction(async (ctx, req) => {
-  if (!(await isAdmin(ctx, req))) {
-    return json({ error: "unauthorized" }, 401);
-  }
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const url = new URL(req.url);
 
   if (req.method === "POST") {
@@ -724,7 +700,7 @@ http.route({
 // --- CRM (contacts, companies, notes, one-to-one reply) ----------------------
 //
 // One POST route with an `op` field rather than a dozen paths, the same shape
-// /api/events already uses. Every op is gated by the operator token on the way
+// /api/events already uses. Every op is gated by the admin sign-in on the way
 // in, so the gate is written once instead of once per resource, and adding a
 // field to the CRM does not mean adding a route, a preflight and a CORS entry
 // to go with it.
@@ -733,7 +709,8 @@ http.route({
 // GET is the only thing a browser will hand to a file save.
 
 const crmOps = httpAction(async (ctx, req) => {
-  if (!(await isAdmin(ctx, req))) return json({ error: "unauthorized" }, 401);
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const body = (await req.json().catch(() => ({}))) as any;
   const op = clean(body.op, 40);
 
@@ -860,7 +837,8 @@ http.route({
 });
 
 const crmContactsCsv = httpAction(async (ctx, req) => {
-  if (!(await isAdmin(ctx, req))) return json({ error: "unauthorized" }, 401);
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const url = new URL(req.url);
   const { contacts } = (await ctx.runQuery(internal.crm.listContacts, {
     search: clean(url.searchParams.get("search") || "", 120) || undefined,
@@ -909,10 +887,11 @@ http.route({
 //
 // Same dispatch shape as the CRM route above. `send` is the only op here that
 // does something irreversible, and it is deliberately not a GET, not idempotent
-// by accident, and not reachable without the operator token.
+// by accident, and not reachable without an admin sign-in.
 
 const campaignOps = httpAction(async (ctx, req) => {
-  if (!(await isAdmin(ctx, req))) return json({ error: "unauthorized" }, 401);
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const body = (await req.json().catch(() => ({}))) as any;
   const op = clean(body.op, 40);
 
@@ -1261,7 +1240,8 @@ http.route({
 // scanner in HID mode types whatever is encoded and staff may also pick a name
 // off the list by hand.
 const checkin = httpAction(async (ctx, req) => {
-  if (!(await isAdmin(ctx, req))) return json({ error: "unauthorized" }, 401);
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const secret = process.env.UNSUB_SECRET;
   if (!secret) return json({ error: "server not configured" }, 500);
 
@@ -1297,7 +1277,8 @@ http.route({
 
 // Live door numbers: expected heads against heads actually through.
 const doorStats = httpAction(async (ctx, req) => {
-  if (!(await isAdmin(ctx, req))) return json({ error: "unauthorized" }, 401);
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const url = new URL(req.url);
   const eventId = await resolveEventKey(ctx, clean(url.searchParams.get("eventId"), 120));
   const out = await ctx.runQuery(internal.rsvps.doorStats, { eventId });
@@ -1315,7 +1296,8 @@ http.route({
 // Remove an RSVP outright. Cancelling is what a guest does; this is the
 // operator's eraser for test rows and mistakes.
 const deleteRsvp = httpAction(async (ctx, req) => {
-  if (!(await isAdmin(ctx, req))) return json({ error: "unauthorized" }, 401);
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
   const body = await req.json().catch(() => ({}) as any);
   const res: any = await ctx.runMutation(internal.rsvps.removeByAdmin, {
     rsvpId: clean(body.rsvpId, 120),

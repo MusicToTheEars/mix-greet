@@ -123,17 +123,11 @@
 <main class="wrap light">
   <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
 
-  <!-- The same gate the back office uses, against the same route, storing the
-       same key. Somebody who signed in over there arrives here already inside;
+  <!-- The same Clerk gate the back office uses (/admin-auth.js). Somebody who
+       signed in over there arrives here already inside;
        this panel is only ever on screen for a session that expired or a tab
        opened straight to this address. -->
-  <div class="panel accent" id="gate">
-    <h2>Team access</h2>
-    <label for="pass">Password</label>
-    <input type="password" id="pass" autocomplete="current-password">
-    <button class="btn" id="enter" type="button">Enter</button>
-    <p class="msg err" id="gate-msg" hidden>Wrong password. Try again.</p>
-  </div>
+  <div class="panel accent" id="gate"></div>
 
   <div id="office" hidden>
 
@@ -184,12 +178,11 @@
   </div>
 </footer>
 
+<script src="/admin-auth.js"></script>
 <script>
-// Same Convex backend and the same session the back office holds. The password
-// is exchanged once for a 12h token under one key, so clicking through from
-// /admin.html does not ask for it a second time.
+// Same Convex backend and the same Clerk session the back office holds, so
+// clicking through from /admin.html does not ask for a sign-in a second time.
 const API_BASE = 'https://good-labrador-980.convex.site';
-const LOGIN = API_BASE + '/api/admin/login';
 const BRAND = API_BASE + '/api/admin/brand-interest';
 
 const $ = id => document.getElementById(id);
@@ -200,52 +193,20 @@ const el = (tag, cls, text) => {
   return n;
 };
 
-let TOKEN = sessionStorage.getItem('mg_token') || '';
-
 // --- transport ---------------------------------------------------------------
-// The list and its CSV are both GETs gated by the same token header, which is
+// The list and its CSV are both GETs gated by the same Authorization header, which is
 // why the CSV cannot be a plain <a href> and comes back as a blob instead.
 async function apiGet(url, asBlob){
-  const r = await fetch(url, { headers:{'x-admin-token':TOKEN} });
-  if (r.status === 401) { signOut(); throw new Error('auth'); }
+  const r = await fetch(url, { headers: await MGAuth.headers() });
+  if (MGAuth.handle(r.status)) throw new Error('auth');
   if (!r.ok) throw new Error((await r.json().catch(()=>({}))).error || 'request failed');
   return asBlob ? r.blob() : r.json();
 }
 
-function signOut(){
-  TOKEN = '';
-  sessionStorage.removeItem('mg_token');
+// Called by /admin-auth.js whenever the sign-in is lost or refused.
+function lockOffice(){
   $('office').hidden = true;
-  $('gate').hidden = false;
 }
-
-async function tryEnter(password){
-  const gm = $('gate-msg');
-  gm.hidden = true;
-  try {
-    const r = await fetch(LOGIN, {
-      method:'POST',
-      headers:{'content-type':'application/json'},
-      body: JSON.stringify({ password })
-    });
-    if (r.status === 401) { gm.textContent = 'Wrong password. Try again.'; gm.hidden = false; return; }
-    if (!r.ok) throw new Error('unreachable');
-    const { token } = await r.json();
-    TOKEN = token;
-    // The same key the back office reads, so signing in here signs in there.
-    sessionStorage.setItem('mg_token', token);
-    $('gate').hidden = true;
-    $('office').hidden = false;
-    $('pass').value = '';
-    loadBrand();
-  } catch(_) {
-    gm.textContent = 'Could not reach the events service. Try again in a minute.';
-    gm.hidden = false;
-  }
-}
-
-$('enter').addEventListener('click', () => tryEnter($('pass').value));
-$('pass').addEventListener('keydown', e => { if (e.key === 'Enter') tryEnter($('pass').value); });
 
 function flash(btn, label){
   const was = btn.textContent;
@@ -457,15 +418,15 @@ function renderBrand(){
   }
 }
 
-// Same 401 contract as apiGet(). Its own function because the write is a POST
+// Same 401/403 contract as apiGet(). Its own function because the write is a POST
 // to the same route the list is read from.
 async function brandPost(body){
   const r = await fetch(BRAND, {
     method:'POST',
-    headers:{'content-type':'application/json','x-admin-token':TOKEN},
+    headers: await MGAuth.headers({'content-type':'application/json'}),
     body: JSON.stringify(body)
   });
-  if (r.status === 401) { signOut(); throw new Error('auth'); }
+  if (MGAuth.handle(r.status)) throw new Error('auth');
   if (!r.ok) throw new Error((await r.json().catch(()=>({}))).error || 'request failed');
   return r.json();
 }
@@ -483,7 +444,7 @@ async function setBrandStatus(r, status){
   try {
     await brandPost({ id: r._id, status });
   } catch(e) {
-    // signOut() has already taken the page off the screen; saying anything else
+    // The gate has already taken the page off the screen; saying anything else
     // here would be writing into a panel nobody can see.
     if (e.message === 'auth') return;
     r.status = was;
@@ -543,9 +504,15 @@ $('brand-csv').addEventListener('click', async e => {
   }
 });
 
-// A token in the session means the operator is already signed in over in the
-// back office, so this page opens on the list rather than on a password box.
-if (TOKEN) { $('gate').hidden = true; $('office').hidden = false; loadBrand(); }
+// A Clerk session from the back office carries over, so this page opens on the
+// list rather than on the sign-in.
+MGAuth.init({
+  apiBase: API_BASE,
+  gate: $('gate'),
+  title: 'Team access',
+  onAdmin: () => { $('office').hidden = false; loadBrand(); },
+  onLocked: lockOffice,
+});
 </script>
 </body>
 </html>

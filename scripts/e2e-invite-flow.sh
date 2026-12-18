@@ -11,6 +11,13 @@
 #
 #   E2E_KEEP=1   leave the deployment up and print its URLs (for poking at it)
 #
+# Admin calls sign in through Clerk, so this needs the Clerk DEVELOPMENT
+# instance's keys (the "Mix and Greet" app): CLERK_PUBLISHABLE_KEY and
+# CLERK_SECRET_KEY, read from the environment or from the repo's local env file
+# (`clerk env pull --app app_3Ncu01yr8NDWBXVvvwYColmsCF1 --instance dev`).
+# E2E_ADMIN_EMAIL / E2E_OUTSIDER_EMAIL default to Clerk test-mode addresses
+# that must exist as users in that instance.
+#
 # Requires Node 20, 22 or 24 somewhere on the machine. The local backend
 # refuses to run "use node" actions (the Wallet pass and the QR renderer) on
 # anything else. The repo's own npm install is not reused because node_modules
@@ -75,6 +82,14 @@ echo "installing backend deps in $WORKDIR"
   (cd "$WORKDIR" && npm install --no-audit --no-fund 2>&1 | tail -20) >&2
   exit 1
 }
+# A fresh resolve now pulls a convex-helpers newer than the locked convex
+# (1.34.x) can bundle ("No matching export ... CommitTsPlaceholder"). Pin it to
+# the version package-lock.json records, which is what production runs.
+HELPERS_VERSION="$(node -p 'require(process.argv[1]).packages["node_modules/convex-helpers"].version' "$REPO/package-lock.json")"
+(cd "$WORKDIR" && npm install --no-audit --no-fund --no-save "convex-helpers@$HELPERS_VERSION" >/dev/null 2>&1) || {
+  echo "ERROR: could not pin convex-helpers@$HELPERS_VERSION" >&2
+  exit 1
+}
 
 # --- bring the deployment up --------------------------------------------------
 # Two ways in, and the difference is only how the backend binary is obtained.
@@ -115,7 +130,21 @@ find_backend_bin() {
 }
 BACKEND_BIN="$(find_backend_bin || true)"
 
-ADMIN_PASSWORD="e2e-door-pass"
+# --- Clerk dev instance --------------------------------------------------------
+LOCAL_ENV="$REPO/.env.local"
+if [ -f "$LOCAL_ENV" ]; then
+  set -a; . "$LOCAL_ENV"; set +a
+fi
+if [ -z "${CLERK_SECRET_KEY:-}" ] || [ -z "${CLERK_PUBLISHABLE_KEY:-}" ]; then
+  echo "ERROR: need CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY (Clerk dev instance)." >&2
+  exit 1
+fi
+case "$CLERK_SECRET_KEY" in sk_test_*) ;; *) echo "ERROR: CLERK_SECRET_KEY must be a dev (sk_test_) key." >&2; exit 1 ;; esac
+# The publishable key is base64 of the Frontend API host plus "$".
+CLERK_ISSUER="https://$(node -e 'const k=process.argv[1].replace(/^pk_(test|live)_/,"");process.stdout.write(Buffer.from(k,"base64").toString().replace(/[$]$/,""))' "$CLERK_PUBLISHABLE_KEY")"
+E2E_ADMIN_EMAIL="${E2E_ADMIN_EMAIL:-mg-admin+clerk_test@example.com}"
+E2E_OUTSIDER_EMAIL="${E2E_OUTSIDER_EMAIL:-mg-outsider+clerk_test@example.com}"
+echo "clerk issuer: $CLERK_ISSUER"
 
 if [ -n "$BACKEND_BIN" ]; then
   # --- self-hosted: run the binary we already have ----------------------------
@@ -159,6 +188,8 @@ if [ -n "$BACKEND_BIN" ]; then
   # The push is a separate, foreground step here: unlike `convex dev`, which
   # watches, this returns when the functions are live, so a failed typecheck
   # stops the script with its own output instead of being buried in a log.
+  # convex/auth.config.ts reads this at push time, so it goes in first.
+  ( cd "$WORKDIR" && npx convex env set CLERK_JWT_ISSUER_DOMAIN "$CLERK_ISSUER" >/dev/null )
   echo "pushing convex/ (typecheck enabled)"
   ( cd "$WORKDIR" && npx convex dev --once --typecheck enable ) || {
     echo "ERROR: the push failed — see the typecheck output above." >&2
@@ -179,6 +210,9 @@ else
     sleep 1
   done
   SITE_URL="$(grep '^CONVEX_SITE_URL=' "$WORKDIR/.env.local" | cut -d= -f2- | tr -d '"')"
+  # The first push fails until convex/auth.config.ts can read the Clerk issuer;
+  # set it, then touch the file so `convex dev` pushes again.
+  ( cd "$WORKDIR" && npx convex env set CLERK_JWT_ISSUER_DOMAIN "$CLERK_ISSUER" >/dev/null && touch convex/auth.config.ts )
   if [ -z "$SITE_URL" ]; then
     echo "ERROR: the deployment never reported an HTTP actions URL." >&2
     cat "$WORKDIR/convex-dev.log" >&2
@@ -198,7 +232,8 @@ echo "deployment ready at $SITE_URL"
 (
   cd "$WORKDIR"
   npx convex env set UNSUB_SECRET "e2e-fixture-secret-not-for-production" >/dev/null
-  npx convex env set ADMIN_PASSWORD "$ADMIN_PASSWORD" >/dev/null
+  npx convex env set CLERK_JWT_ISSUER_DOMAIN "$CLERK_ISSUER" >/dev/null
+  npx convex env set ADMIN_EMAILS "scetch@academix.la,lawrenceberment@gmail.com,$E2E_ADMIN_EMAIL" >/dev/null
   npx convex env set SITE_ORIGIN "http://127.0.0.1:8888" >/dev/null
   npx convex env set INVITE_ORIGIN "http://127.0.0.1:8888" >/dev/null
   # The public routes are rate limited per caller, and every case in this suite
@@ -221,6 +256,7 @@ export E2E_CONVEX_DIR="$WORKDIR"
 # E2E_MODULE_BASE is where the test resolves its QR decoders from: the scratch
 # install, so the repo itself never needs node_modules to run this.
 echo
-API="$SITE_URL" ADMIN_PASSWORD="$ADMIN_PASSWORD" E2E_MODULE_BASE="$WORKDIR" \
+API="$SITE_URL" ADMIN_TOKEN_EMAIL="$E2E_ADMIN_EMAIL" E2E_OUTSIDER_EMAIL="$E2E_OUTSIDER_EMAIL" \
+  CLERK_SECRET_KEY="$CLERK_SECRET_KEY" E2E_MODULE_BASE="$WORKDIR" \
   E2E_CONVEX_DIR="$WORKDIR" \
   node "$REPO/scripts/e2e-invite-flow.mjs"

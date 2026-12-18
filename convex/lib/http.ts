@@ -8,7 +8,7 @@ export function corsHeaders(extra?: Record<string, string>): Record<string, stri
   return {
     "content-type": "application/json",
     "access-control-allow-origin": origin,
-    "access-control-allow-headers": "content-type, x-admin-pass, x-admin-token",
+    "access-control-allow-headers": "content-type, authorization",
     "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-max-age": "86400",
     "vary": "Origin",
