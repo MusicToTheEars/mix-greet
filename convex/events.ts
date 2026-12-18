@@ -44,7 +44,7 @@ const INVITE_PATH = "/i/";
 // Host to print in invite links. Deliberately its OWN env var, separate from
 // SITE_ORIGIN: SITE_ORIGIN is the CORS allow-origin (see lib/http.ts) and must
 // match the host the browser actually serves the site from, which today is
-// www.mixandgreet.com. The link we hand a human is the bare apex, which Vercel
+// www.mixandgreet.com. The link we hand a human is the bare apex, which the host
 // 308s to www with the path intact. Tying the two together would mean choosing
 // between a pretty link and a working fetch. SITE_ORIGIN is still honoured as a
 // fallback so a single-variable setup keeps working.
