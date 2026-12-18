@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var CLERK_PUBLISHABLE_KEY = 'pk_test_dG9waWNhbC1hbmNob3Z5LTQ1ODguY2xlcmsuYWNjb3VudHMuZGV2JA';
+  var CLERK_PUBLISHABLE_KEY = 'pk_live_Y2xlcmsubWl4YW5kZ3JlZXQuY29tJA';
   // Exact versions, never a floating major: a CDN publish must not change the
   // sign-in on a page nobody redeployed.
   var CLERK_JS_SRC = 'https://cdn.jsdelivr.net/npm/@clerk/clerk-js@6.50.6/dist/clerk.browser.js';
