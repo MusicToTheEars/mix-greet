@@ -16,7 +16,9 @@
 # CLERK_SECRET_KEY, read from the environment or from the repo's local env file
 # (`clerk env pull --app app_3Ncu01yr8NDWBXVvvwYColmsCF1 --instance dev`).
 # E2E_ADMIN_EMAIL / E2E_OUTSIDER_EMAIL default to Clerk test-mode addresses
-# that must exist as users in that instance.
+# that must exist as users in that instance. The brand-partner case creates and
+# then deletes E2E_PARTNER_EMAIL (default mg-partner+clerk_test@example.com)
+# itself.
 #
 # Requires Node 20, 22 or 24 somewhere on the machine. The local backend
 # refuses to run "use node" actions (the Wallet pass and the QR renderer) on
@@ -234,6 +236,9 @@ echo "deployment ready at $SITE_URL"
   npx convex env set UNSUB_SECRET "e2e-fixture-secret-not-for-production" >/dev/null
   npx convex env set CLERK_JWT_ISSUER_DOMAIN "$CLERK_ISSUER" >/dev/null
   npx convex env set ADMIN_EMAILS "scetch@academix.la,lawrenceberment@gmail.com,$E2E_ADMIN_EMAIL" >/dev/null
+  # Brand partner add/revoke creates and deletes Clerk users through the Backend
+  # API. Dev instance key only (checked sk_test_ above), local backend only.
+  npx convex env set CLERK_SECRET_KEY "$CLERK_SECRET_KEY" >/dev/null
   npx convex env set SITE_ORIGIN "http://127.0.0.1:8888" >/dev/null
   npx convex env set INVITE_ORIGIN "http://127.0.0.1:8888" >/dev/null
   # The public routes are rate limited per caller, and every case in this suite

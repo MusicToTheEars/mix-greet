@@ -2,7 +2,7 @@ import { httpRouter } from "convex/server";
 import { httpAction, internalMutation } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
-import { checkBrandPassword, requireAdmin } from "./auth";
+import { requireAdmin, requireBrandAccess } from "./auth";
 import { inviteOrigin } from "./events";
 import { resend } from "./email";
 import { verifyUnsubToken } from "./lib/unsub";
@@ -11,117 +11,20 @@ import { json, preflight, clean, corsHeaders, csvCell, htmlPage } from "./lib/ht
 
 const http = httpRouter();
 
-// --- Login throttle -----------------------------------------------------------
-// The two mutations below live in this module, not auth.ts, on purpose: they
-// count HTTP requests to one route and answer 429. Nothing under the transport
-// layer knows they exist, and auth.ts stays about what a valid credential is.
-//
-// Budget: 5 failures per caller per 15 minutes, then that caller is locked out
-// for 15 minutes. A second counter with a much wider budget (40) sums every
-// failure from every caller, so a spray across forged x-forwarded-for values —
-// which is the only caller identity a Convex httpAction can see, and is
-// trivially spoofable — still runs out of road. 40 wrong passwords in a quarter
-// hour is nothing an operator with one shared password will ever produce.
-const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const LOGIN_MAX_PER_CLIENT = 5;
-const LOGIN_MAX_GLOBAL = 40;
-const LOGIN_GLOBAL_KEY = "global";
-
-// The only caller identity a Convex httpAction can see. Shared with the public
-// rate limits below, which have the same forgeable-header problem and answer it
-// the same way: a global bucket behind the per-caller one.
+// The only caller identity a Convex httpAction can see, and it is trivially
+// spoofable, which is why every limit below pairs a per-caller bucket with a
+// global one.
 function callerKey(req: Request): string {
   const fwd = clean((req.headers.get("x-forwarded-for") || "").split(",")[0], 64);
   return fwd ? `ip:${fwd}` : "ip:unknown";
 }
 
-async function loginBucket(ctx: any, key: string) {
-  return await ctx.db
-    .query("adminLoginAttempts")
-    .withIndex("by_key", (q: any) => q.eq("key", key))
-    .first();
-}
-
-// Checked BEFORE the password is compared, so a locked-out caller cannot even
-// use the endpoint as a timing oracle. Also the only place stale rows are
-// pruned, which keeps the write path free of housekeeping.
-// `globalKey` exists so a second password gate can have its own backstop.
-// /brand-interest is guarded by a different secret, handed to different people;
-// sharing one global counter would mean a brand mistyping their password could
-// lock the operator out of the back office, which is exactly backwards.
-export const gateLogin = internalMutation({
-  args: { clientKey: v.string(), now: v.number(), globalKey: v.optional(v.string()) },
-  handler: async (ctx, { clientKey, now, globalKey }) => {
-    let retryAfter = 0;
-    for (const key of [clientKey, globalKey ?? LOGIN_GLOBAL_KEY]) {
-      const row = await loginBucket(ctx, key);
-      if (!row) continue;
-      if (row.lockedUntil <= now && now - row.windowStart > LOGIN_WINDOW_MS) {
-        await ctx.db.delete(row._id);
-        continue;
-      }
-      if (row.lockedUntil > now) {
-        retryAfter = Math.max(retryAfter, Math.ceil((row.lockedUntil - now) / 1000));
-      }
-    }
-    return { allowed: retryAfter === 0, retryAfter };
-  },
-});
-
-// Recorded AFTER the comparison, once, for both buckets.
-export const settleLogin = internalMutation({
-  args: {
-    clientKey: v.string(),
-    now: v.number(),
-    ok: v.boolean(),
-    globalKey: v.optional(v.string()),
-  },
-  handler: async (ctx, { clientKey, now, ok, globalKey }) => {
-    const globalBucket = globalKey ?? LOGIN_GLOBAL_KEY;
-    const buckets: Array<[string, number]> = [
-      [clientKey, LOGIN_MAX_PER_CLIENT],
-      [globalBucket, LOGIN_MAX_GLOBAL],
-    ];
-    for (const [key, max] of buckets) {
-      const row = await loginBucket(ctx, key);
-      if (ok) {
-        // A correct password clears that caller's record and nothing else. The
-        // global counter deliberately survives: one operator logging in during
-        // a spray must not hand the sprayer a fresh budget.
-        if (key === clientKey && row) await ctx.db.delete(row._id);
-        continue;
-      }
-      if (!row) {
-        await ctx.db.insert("adminLoginAttempts", {
-          key,
-          windowStart: now,
-          failures: 1,
-          lockedUntil: 0,
-        });
-        continue;
-      }
-      // Window lapsed and no lock outstanding: start a fresh count in place.
-      if (row.lockedUntil <= now && now - row.windowStart > LOGIN_WINDOW_MS) {
-        await ctx.db.patch(row._id, { windowStart: now, failures: 1, lockedUntil: 0 });
-        continue;
-      }
-      const failures = row.failures + 1;
-      await ctx.db.patch(row._id, {
-        failures,
-        lockedUntil: failures >= max ? now + LOGIN_WINDOW_MS : row.lockedUntil,
-      });
-    }
-  },
-});
-
 // --- Public route rate limits -------------------------------------------------
-// The login throttle above counts failures, because a wrong password is the
-// thing worth rationing there. These count requests: /api/rsvp, /api/pass and
+// These count requests: /api/rsvp, /api/pass and
 // /api/qr all succeed by design, and succeeding is what costs — a row and a
 // queued email, a signed 200 KB bundle from a Node action, a rendered PNG.
 //
-// One 15-minute window, same as the login throttle, so an operator reading the
-// logs has one number in their head rather than two. No lockout: the window
+// One 15-minute window. No lockout: the window
 // lapses on its own. These are things guests genuinely do, and a guest who
 // reloads their code on a bad signal at the door should wait a moment, not be
 // shut out of the event they paid attention to.
@@ -141,8 +44,8 @@ const RATE_BUDGETS: Record<string, { client: number; global: number }> = {
   // The cheapest, and the one a guest legitimately refreshes at a dark door.
   qr: { client: 60, global: 1200 },
   // /brand-interest. A brand submits once, occasionally twice after a rethink.
-  // The budget is small because the route is already behind a password and each
-  // success costs a row, a contact upsert and a queued email.
+  // The budget is small because the route is already behind a partner sign-in
+  // and each success costs a row, a contact upsert and a queued email.
   brandinterest: { client: 6, global: 120 },
 };
 
@@ -479,62 +382,25 @@ http.route({ path: "/api/admin/rsvps.csv", method: "OPTIONS", handler: httpActio
 
 // --- Brand Activation & Partnership Interest (/brand-interest) ---------------
 //
-// Two routes and one read. The page is a questionnaire handed to brands, so the
-// password that opens it is NOT the operator's: BRAND_PASSWORD is a second
-// secret, exchanged here for its own 12h token in its own table, and a token
-// minted by this route is worthless at every /api/admin/* route on this
-// deployment.
+// Clerk sign-in, like the back office, but a different allowlist:
+// requireBrandAccess() passes a verified email that is an ACTIVE brandPartners
+// row (staff add them on /partnerships) or is on ADMIN_EMAILS. No token is 401,
+// anyone else is 403. A partner's token is still refused by every
+// /api/admin/* route, which run requireAdmin().
 //
 // The gate is server-side and not decoration. This repo is public and the
-// static file ships to a CDN, so a password compared in the browser would be a
-// password published in the page — the questionnaire's contents stay behind
-// this call, and the page has nothing to render until it succeeds.
+// static file ships to a CDN, so the questionnaire's contents stay behind
+// GET /api/brand/whoami and the page has nothing to render until it succeeds.
 
-const BRAND_GLOBAL_KEY = "brand:global";
-
-const brandGate = httpAction(async (ctx, req) => {
-  const now = Date.now();
-  // Prefixed so brand-side failures fill brand-side buckets. Without the prefix
-  // a brand fat-fingering the password five times would lock that IP out of the
-  // back office too.
-  const clientKey = `brand:${callerKey(req)}`;
-
-  const gate = await ctx.runMutation(internal.http.gateLogin, {
-    clientKey,
-    now,
-    globalKey: BRAND_GLOBAL_KEY,
-  });
-  if (!gate.allowed) {
-    return new Response(
-      JSON.stringify({ error: "too many attempts — try again later" }),
-      {
-        status: 429,
-        headers: corsHeaders({ "retry-after": String(gate.retryAfter) }),
-      },
-    );
-  }
-
-  const body = (await req.json().catch(() => ({}))) as any;
-  const ok = checkBrandPassword(clean(body.password, 200));
-  await ctx.runMutation(internal.http.settleLogin, {
-    clientKey,
-    now,
-    ok,
-    globalKey: BRAND_GLOBAL_KEY,
-  });
-  if (!ok) return json({ error: "unauthorized" }, 401);
-
-  const token = crypto.randomUUID() + crypto.randomUUID().replace(/-/g, "");
-  const { expiresAt } = await ctx.runMutation(internal.brandInterest.createSession, {
-    token,
-    now: Date.now(),
-  });
-  return json({ ok: true, token, expiresAt });
+// GET /api/brand/whoami: the page asks this before it builds the form.
+const brandWhoami = httpAction(async (ctx) => {
+  const check = await requireBrandAccess(ctx);
+  if (!check.ok) return json({ error: check.error }, check.status);
+  return json({ ok: true, email: check.email, role: check.role });
 });
-
-http.route({ path: "/api/brand/gate", method: "POST", handler: brandGate });
+http.route({ path: "/api/brand/whoami", method: "GET", handler: brandWhoami });
 http.route({
-  path: "/api/brand/gate",
+  path: "/api/brand/whoami",
   method: "OPTIONS",
   handler: httpAction(async () => preflight()),
 });
@@ -543,7 +409,7 @@ http.route({
 // The labels are not checked against an allowlist on purpose — the option text
 // lives in the page and will be reworded there long before it is here, and a
 // server that rejects a label the page is currently printing loses a real lead
-// to defend against a bored attacker who already knows the password. Length and
+// to defend against a signed-in partner with time on their hands. Length and
 // count are what actually need bounding.
 function cleanList(value: unknown, maxItems = 40, maxLen = 200): string[] {
   if (!Array.isArray(value)) return [];
@@ -554,17 +420,15 @@ function cleanList(value: unknown, maxItems = 40, maxLen = 200): string[] {
 }
 
 const brandInterest = httpAction(async (ctx, req) => {
+  // Identity first: a caller with no access learns nothing else about the route
+  // and does not spend anyone's rate budget.
+  const access = await requireBrandAccess(ctx);
+  if (!access.ok) return json({ error: access.error }, access.status);
+
   const capped = await rateLimited(ctx, req, "brandinterest");
   if (capped) return capped;
 
   const body = (await req.json().catch(() => ({}))) as any;
-
-  const token = clean(body.token, 200);
-  const valid = await ctx.runQuery(internal.brandInterest.validateToken, {
-    token,
-    now: Date.now(),
-  });
-  if (!valid) return json({ error: "session expired — reload and re-enter the password" }, 401);
 
   // Honeypot, same shape as /api/rsvp: success-shaped so a bot learns nothing,
   // and already charged against the rate budget above.
@@ -581,6 +445,8 @@ const brandInterest = httpAction(async (ctx, req) => {
   }
 
   const { id } = await ctx.runMutation(internal.brandInterest.record, {
+    // Whose access was used, from the verified token, never from the body.
+    submittedBy: access.email,
     submission: {
       company,
       contact,
@@ -648,7 +514,7 @@ const adminBrandInterest = httpAction(async (ctx, req) => {
     // never splits into two columns when the sheet is opened.
     const j = (list: string[] | undefined) => (list ?? []).join("; ");
     const header =
-      "submittedAt,status,company,contact,title,email,timeline,budget,goals,solutions,audience,audienceOther,categories,categoriesOther,impact,success,context";
+      "submittedAt,status,company,contact,title,email,submittedBy,timeline,budget,goals,solutions,audience,audienceOther,categories,categoriesOther,impact,success,context";
     const lines = rows.map((r: any) =>
       [
         new Date(r.submittedAt).toISOString(),
@@ -657,6 +523,7 @@ const adminBrandInterest = httpAction(async (ctx, req) => {
         r.contact,
         r.title,
         r.email,
+        r.submittedBy,
         r.timeline,
         r.budget,
         j(r.goals),
@@ -693,6 +560,56 @@ http.route({
 http.route({ path: "/api/admin/brand-interest.csv", method: "GET", handler: adminBrandInterest });
 http.route({
   path: "/api/admin/brand-interest.csv",
+  method: "OPTIONS",
+  handler: httpAction(async () => preflight()),
+});
+
+// --- Admin: brand partners (who may open /brand-interest) --------------------
+//
+// GET lists every partner (active and revoked). POST { op: "add", email, name?,
+// company?, notify? } adds one and creates their Clerk account; POST
+// { op: "revoke", email } revokes one and deletes that account unless the
+// address is on ADMIN_EMAILS. See convex/brandPartners.ts.
+const adminBrandPartners = httpAction(async (ctx, req) => {
+  const denied = await adminDenied(ctx);
+  if (denied) return denied;
+
+  if (req.method === "GET") {
+    return json({ partners: await ctx.runQuery(internal.brandPartners.list, {}) });
+  }
+
+  const body = (await req.json().catch(() => ({}))) as any;
+  const op = clean(body.op, 20);
+  try {
+    if (op === "add") {
+      return json(
+        await ctx.runAction(internal.brandPartners.add, {
+          email: clean(body.email, 200),
+          name: clean(body.name, 120) || undefined,
+          company: clean(body.company, 160) || undefined,
+          notify: body.notify === true,
+        }),
+      );
+    }
+    if (op === "revoke") {
+      return json(
+        await ctx.runAction(internal.brandPartners.revoke, { email: clean(body.email, 200) }),
+      );
+    }
+    return json({ error: "op must be add or revoke" }, 400);
+  } catch (err: any) {
+    // brandPartners throws ConvexError for anything staff should read (its data
+    // survives production redaction); anything else gets a generic line.
+    const msg =
+      typeof err?.data === "string" ? err.data : "Could not update brand access. Try again.";
+    return json({ error: msg }, 400);
+  }
+});
+
+http.route({ path: "/api/admin/brand-partners", method: "GET", handler: adminBrandPartners });
+http.route({ path: "/api/admin/brand-partners", method: "POST", handler: adminBrandPartners });
+http.route({
+  path: "/api/admin/brand-partners",
   method: "OPTIONS",
   handler: httpAction(async () => preflight()),
 });

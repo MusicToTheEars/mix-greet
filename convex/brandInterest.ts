@@ -1,11 +1,12 @@
 // Brand Activation & Partnership Interest — the data layer behind
 // /brand-interest.
 //
-// Three things live here and nothing else does: the gate session a brand holds
-// while it fills the questionnaire, the write that records a finished
-// submission, and the notification that puts it in front of a human. The HTTP
-// surface (routes, rate limits, CORS) stays in http.ts, the same as every other
-// feature on this deployment.
+// Two things live here and nothing else does: the write that records a
+// finished submission, and the notification that puts it in front of a human.
+// Who may submit is decided before either runs, by requireBrandAccess() in
+// convex/auth.ts (Clerk sign-in + the brandPartners list, see
+// convex/brandPartners.ts). The HTTP surface (routes, rate limits, CORS) stays
+// in http.ts, the same as every other feature on this deployment.
 
 import {
   internalAction,
@@ -16,34 +17,6 @@ import { internal } from "./_generated/api";
 import { v } from "convex/values";
 import { resend } from "./email";
 import { enrichContact } from "./crm";
-
-// Same 12 hours as an admin session. A brand filling this in is doing it in one
-// sitting; the TTL only has to outlive an interrupted afternoon.
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-
-// --- Gate sessions ----------------------------------------------------------
-
-export const createSession = internalMutation({
-  args: { token: v.string(), now: v.number() },
-  handler: async (ctx, { token, now }) => {
-    const expiresAt = now + SESSION_TTL_MS;
-    await ctx.db.insert("brandSessions", { token, expiresAt });
-    return { expiresAt };
-  },
-});
-
-export const validateToken = internalQuery({
-  args: { token: v.string(), now: v.number() },
-  handler: async (ctx, { token, now }) => {
-    if (!token) return false;
-    const session = await ctx.db
-      .query("brandSessions")
-      .withIndex("by_token", (q) => q.eq("token", token))
-      .unique();
-    if (!session) return false;
-    return session.expiresAt > now;
-  },
-});
 
 // --- The submission ---------------------------------------------------------
 
@@ -69,12 +42,15 @@ const submission = v.object({
 });
 
 export const record = internalMutation({
-  args: { submission },
-  handler: async (ctx, { submission: s }) => {
+  // submittedBy: the verified Clerk email of the signed-in caller, set by the
+  // route from the token, never from the request body.
+  args: { submission, submittedBy: v.string() },
+  handler: async (ctx, { submission: s, submittedBy }) => {
     const now = Date.now();
     const id = await ctx.db.insert("brandInterests", {
       ...s,
       email: s.email.trim().toLowerCase(),
+      submittedBy: submittedBy.trim().toLowerCase(),
       status: "new",
       submittedAt: now,
     });
@@ -190,6 +166,7 @@ function renderNotification(s: any, siteOrigin: string): { html: string; text: s
     ["Contact", s.contact],
     ["Title / Department", s.title],
     ["Email", s.email],
+    ["Signed in as", s.submittedBy && s.submittedBy !== s.email ? s.submittedBy : ""],
     ["Target date / timeline", s.timeline],
     ["Estimated budget", s.budget],
   ].filter(([, value]) => String(value ?? "").trim());

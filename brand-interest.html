@@ -9,7 +9,7 @@
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <!-- The link is emailed to a brand contact, so it previews in Outlook and in
-     LinkedIn DMs before anyone reaches the password. -->
+     LinkedIn DMs before anyone signs in. -->
 <meta property="og:type" content="website">
 <meta property="og:title" content="Brand Activation &amp; Partnership Interest · Mix &amp; Greet">
 <meta property="og:description" content="Where creative brands meet the creative community. Tell us what you want to accomplish and we will match it to the right Academix BEAT Lab activation.">
@@ -31,7 +31,7 @@
    type all come from brand.css; this sheet adds only what the
    questionnaire itself needs:
 
-     the gate      one password, one field, nothing rendered behind it
+     the gate      Clerk email-code sign-in, nothing rendered behind it
      the stepper   eight steps, one on screen at a time
      the options   selectable cards instead of a wall of checkboxes
      the review    every answer read back before anything is sent
@@ -148,6 +148,17 @@ main.wrap.bi{padding-bottom:8px}
   font-size:clamp(28px,4.4vw,38px);letter-spacing:.02em;line-height:.94;color:var(--text)}
 #gate .gate-note{color:var(--text-muted);font-size:12.5px;line-height:1.75;margin-top:10px}
 #gate .btn{width:100%;text-align:center}
+/* The Clerk card sits inside the gate panel, under the page's own heading and
+   note, so it drops its own frame and reads as part of the panel. */
+#gate-auth{margin-top:18px}
+#gate-auth .mg-denied .msg{margin-top:8px}
+
+/* Who is signed in, and the way out, above the questionnaire. */
+.who{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  margin-top:22px;font-size:12px;color:var(--text-muted)}
+.who b{color:var(--text);font-weight:700;overflow-wrap:anywhere}
+.who button{background:none;border:0;padding:0;color:var(--accent-ink);font:inherit;font-size:12px;
+  letter-spacing:.14em;text-transform:uppercase;font-weight:700;text-decoration:underline;cursor:pointer}
 
 /* ---------- progress ---------- */
 .progress{margin-top:26px}
@@ -389,9 +400,10 @@ body.modal-open{overflow:hidden}
   <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
 
   <!-- ---------- the gate ----------
-       Nothing below this is in the document until the password clears: the
-       questionnaire is built by JS after /api/brand/gate returns a token, so
-       a saved copy of this file is an empty shell. -->
+       Clerk email-code sign-in (/admin-auth.js). Nothing below this is in the
+       document until GET /api/brand/whoami accepts the signed-in account (an
+       active brand partner, or staff): the questionnaire is built by JS after
+       that, so a saved copy of this file is an empty shell. -->
   <div class="panel accent spot" id="gate">
     <div class="lock" aria-hidden="true">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -399,16 +411,18 @@ body.modal-open{overflow:hidden}
       </svg>
     </div>
     <h2 id="gate-title" data-scramble="Partner access">Partner access</h2>
-    <p class="gate-note">This questionnaire is shared by invitation. Enter the access password from your
-      Academix contact to open it.</p>
-    <label for="pass">Access password</label>
-    <input type="password" id="pass" autocomplete="current-password" enterkeyhint="go">
-    <button class="btn" id="enter" type="button">Open the questionnaire</button>
+    <p class="gate-note">This questionnaire is shared by invitation. Sign in with the email address your
+      Academix contact added for you. We will email you a one-time code; there is no password.</p>
     <p class="msg err" id="gate-msg" hidden></p>
+    <div id="gate-auth"></div>
   </div>
 
   <!-- ---------- the questionnaire ---------- -->
   <div id="form" hidden>
+    <p class="who">
+      <span>Signed in as <b id="who-email"></b></span>
+      <button type="button" id="signout">Sign out</button>
+    </p>
     <div class="progress">
       <div class="pbar" role="progressbar" aria-label="Questionnaire progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="pbar"><i id="pfill"></i></div>
       <div class="prail" id="prail" role="tablist" aria-label="Sections"></div>
@@ -464,21 +478,22 @@ body.modal-open{overflow:hidden}
   </div>
 </footer>
 
+<script src="/admin-auth.js"></script>
 <script>
 /* ============================================================
    /brand-interest: client.
 
-   Order of business: open the gate, build the eight steps, keep every
-   answer in one object, read the whole object back in a dialog, and only
-   then POST it. The questionnaire markup does not exist until the gate
-   clears, which is the point of gating it server-side: this file is on a
+   Order of business: sign in (Clerk, via /admin-auth.js), build the
+   eight steps, keep every answer in one object, read the whole object back
+   in a dialog, and only then POST it with the Clerk token. The
+   questionnaire markup does not exist until /api/brand/whoami accepts the
+   account, which is the point of gating it server-side: this file is on a
    CDN and in a public repo, so the page has to be empty until Convex says
    otherwise.
    ============================================================ */
 
 // Convex HTTP Actions deployment for Mix & Greet (public URL, not a secret).
 const API = 'https://good-labrador-980.convex.site';
-const GATE_URL = API + '/api/brand/gate';
 const POST_URL = API + '/api/brand-interest';
 
 const $ = id => document.getElementById(id);
@@ -593,7 +608,6 @@ const A = {
   website: '' // honeypot
 };
 
-let TOKEN = '';
 let step = 0;
 let seen = 0; // furthest step reached, so the rail cannot skip ahead
 
@@ -1049,11 +1063,17 @@ async function submit(){
   const was = btn.textContent;
   btn.textContent = 'Sending…';
   try {
+    let headers;
+    try {
+      headers = await MGAuth.headers({'content-type': 'application/json'});
+    } catch (e){
+      if (e && e.auth){ signInAgain(); return; }
+      throw e;
+    }
     const r = await fetch(POST_URL, {
       method: 'POST',
-      headers: {'content-type': 'application/json'},
+      headers,
       body: JSON.stringify({
-        token: TOKEN,
         company: A.company.trim(), contact: A.contact.trim(), title: A.title.trim(),
         email: A.email.trim(), timeline: A.timeline.trim(),
         goals: A.goals, solutions: A.solutions,
@@ -1064,11 +1084,12 @@ async function submit(){
         website: A.website
       })
     });
-    if (r.status === 401){
-      // The 12h token lapsed mid-form. Say so where they can act on it rather
-      // than dumping them back at the gate with a filled-in form thrown away.
-      msg.textContent = 'Your access session expired. Reload the page, re-enter the password, and your answers will need to be entered again. Sorry about that.';
-      msg.hidden = false;
+    if (r.status === 401 || r.status === 403){
+      // Signed out, or access was revoked, mid-form. The gate comes back and
+      // says which; the answers stay in memory, so signing back in (or being
+      // re-added) picks up where they left off.
+      signInAgain();
+      MGAuth.handle(r.status);
       return;
     }
     if (r.status === 429){
@@ -1106,72 +1127,66 @@ document.addEventListener('keydown', (e) => {
 });
 
 // --- the gate ---------------------------------------------------------------
-// The password buys a 12h token, the same trade the back office makes. It is
-// kept in sessionStorage so a reload mid-form does not ask for it again, and it
-// dies with the tab.
+// Clerk email-code sign-in through /admin-auth.js, the same loader the back
+// office uses, pointed at /api/brand/whoami: that route accepts an active
+// brand partner or staff, answers 403 for anyone else, and the loader then
+// shows "This account is not authorized" with a Sign out button.
 
+let opened = false;
+let signedInAs = '';
 function openQuestionnaire(){
   $('gate').hidden = true;
+  $('gate-msg').hidden = true;
+  if (!$('sent').hidden) return;
   $('form').hidden = false;
   seen = Math.max(seen, 0);
   renderStep(1);
-  spotlight($('deckPanel'));
+  if (!opened){ spotlight($('deckPanel')); opened = true; }
 }
 
-async function tryEnter(){
-  const msg = $('gate-msg');
-  const btn = $('enter');
-  const pw = $('pass').value;
-  msg.hidden = true;
-  if (!pw){ msg.textContent = 'Enter the access password.'; msg.hidden = false; return; }
-  btn.disabled = true;
-  const was = btn.textContent;
-  btn.textContent = 'Checking…';
-  try {
-    const r = await fetch(GATE_URL, {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({password: pw})
-    });
-    if (r.status === 401){ msg.textContent = 'That password did not work. Check it with your Academix contact.'; msg.hidden = false; return; }
-    if (r.status === 429){ msg.textContent = 'Too many attempts. Give it a few minutes and try again.'; msg.hidden = false; return; }
-    if (!r.ok) throw new Error('unreachable');
-    const out = await r.json();
-    TOKEN = out.token;
-    try {
-      sessionStorage.setItem('mg_brand_token', TOKEN);
-      sessionStorage.setItem('mg_brand_exp', String(out.expiresAt || 0));
-    } catch(_){}
-    $('pass').value = '';
-    openQuestionnaire();
-  } catch(_){
-    msg.textContent = 'Could not reach the server. Check your connection and try again.';
-    msg.hidden = false;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = was;
-  }
+function lockQuestionnaire(){
+  closeReview();
+  $('form').hidden = true;
+  $('gate').hidden = false;
 }
 
-$('enter').addEventListener('click', tryEnter);
-$('pass').addEventListener('keydown', (e) => { if (e.key === 'Enter') tryEnter(); });
+// A send refused for auth. The gate takes over; this line says the answers
+// are not lost.
+function signInAgain(){
+  closeReview();
+  const m = $('gate-msg');
+  m.textContent = 'Your sign-in ended before that was sent. Sign in again and your answers will still be here.';
+  m.hidden = false;
+}
+
+// Signing out reloads the page, so answers typed in this tab never carry over
+// to whoever signs in next on the same computer.
+$('signout').addEventListener('click', () => {
+  MGAuth.signOut().then(() => location.reload(), () => location.reload());
+});
 
 // --- boot -------------------------------------------------------------------
 document.querySelectorAll('.split').forEach(splitText);
 scramble($('gate-title'));
 spotlight($('gate'));
 
-(function restore(){
-  let t = '', exp = 0;
-  try {
-    t = sessionStorage.getItem('mg_brand_token') || '';
-    exp = Number(sessionStorage.getItem('mg_brand_exp') || 0);
-  } catch(_){}
-  if (t && (!exp || exp > Date.now())){
-    TOKEN = t;
+MGAuth.init({
+  apiBase: API,
+  gate: $('gate-auth'),
+  title: '',
+  whoamiPath: '/api/brand/whoami',
+  place: 'questionnaire',
+  deniedHint: 'Sign out and use the email address your Academix contact added, or ask them to add this one.',
+  onAdmin: (email) => {
+    $('who-email').textContent = email;
+    // The signed-in address is the natural reply-to; they can still name a
+    // different contact on the first step.
+    if (email && (!A.email || A.email === signedInAs)) A.email = email;
+    signedInAs = email;
     openQuestionnaire();
-  }
-})();
+  },
+  onLocked: lockQuestionnaire,
+});
 
 /* ---------- ambient field on the dark band ----------
    Three parallax planes of soft motes, cream with one in six in brand red,

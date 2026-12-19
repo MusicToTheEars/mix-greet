@@ -622,6 +622,66 @@ async function main() {
       }
     }
   }
+
+  step("27. brand partners: Clerk sign-in + the staff-managed list open /brand-interest");
+  // The questionnaire used to open with a shared BRAND_PASSWORD. Now the caller
+  // must be signed in, and their verified email must be an active
+  // brandPartners row or on ADMIN_EMAILS. Staff add and revoke partners through
+  // /api/admin/brand-partners, which also creates and deletes the partner's
+  // Clerk account (Backend API, CLERK_SECRET_KEY on the deployment).
+  const PARTNER = process.env.E2E_PARTNER_EMAIL || "mg-partner+clerk_test@example.com";
+  const brandForm = {
+    company: `E2E Brand ${stamp}`, contact: "Pat Partner", email: mail("brand"),
+    goals: ["Increase product awareness"], solutions: [], audience: ["DJs"],
+    categories: [], impact: [], budget: "Budget to be determined",
+  };
+  const bearerOf = (t) => ({ authorization: `Bearer ${t}` });
+  check("brand: no sign-in is refused at whoami (401)", (await req("/api/brand/whoami")).status === 401);
+  check("brand: no sign-in cannot submit (401)", (await jsonPost("/api/brand-interest", brandForm)).status === 401);
+  check("brand: the old password route is gone (404)",
+    (await jsonPost("/api/brand/gate", { password: "x" })).status === 404);
+  if (process.env.E2E_OUTSIDER_EMAIL) {
+    const outsiderTok = await adminBearer({ email: process.env.E2E_OUTSIDER_EMAIL });
+    check("brand: signed in but not a partner is refused (403)",
+      (await req("/api/brand/whoami", { headers: bearerOf(outsiderTok) })).status === 403);
+    check("brand: signed in but not a partner cannot submit (403)",
+      (await jsonPost("/api/brand-interest", brandForm, bearerOf(outsiderTok))).status === 403);
+  }
+  const adminWho = await adminGet("/api/brand/whoami");
+  check("brand: an ADMIN_EMAILS admin can open the questionnaire", adminWho.status === 200 && adminWho.body?.role === "admin",
+    JSON.stringify(adminWho.body));
+
+  const added = await adminPost("/api/admin/brand-partners", { op: "add", email: PARTNER.toUpperCase(), name: "Pat Partner", company: "E2E Brand" });
+  check("brand: staff add a partner (email normalised)", added.status === 200 && added.body?.email === PARTNER,
+    JSON.stringify(added.body));
+  const listed = await adminGet("/api/admin/brand-partners");
+  const row = (listed.body?.partners || []).find((p) => p.email === PARTNER);
+  check("brand: the partner is listed active with a Clerk user id", !!row && !row.revokedAt && /^user_/.test(row.clerkUserId || ""),
+    JSON.stringify(row));
+
+  const partnerTok = await adminBearer({ email: PARTNER }).catch((e) => `none: ${e.message}`);
+  const pWho = await req("/api/brand/whoami", { headers: bearerOf(partnerTok) });
+  check("brand: the partner's own Clerk account signs in to the questionnaire", pWho.status === 200 && pWho.body?.role === "partner",
+    JSON.stringify(pWho.body));
+  const sent = await jsonPost("/api/brand-interest", brandForm, bearerOf(partnerTok));
+  check("brand: the partner submits the questionnaire", sent.status === 200 && sent.body?.ok === true, JSON.stringify(sent.body));
+  const subs = await adminGet("/api/admin/brand-interest");
+  const sub = (subs.body?.submissions || []).find((x) => x.company === brandForm.company);
+  check("brand: the submission is tied to the signed-in email", sub?.submittedBy === PARTNER, JSON.stringify(sub?.submittedBy));
+  check("brand: a partner token does not open the back office (403)",
+    (await jsonPost("/api/events", { action: "list" }, bearerOf(partnerTok))).status === 403);
+  check("brand: a partner cannot add partners (403)",
+    (await jsonPost("/api/admin/brand-partners", { op: "add", email: mail("sneak") }, bearerOf(partnerTok))).status === 403);
+
+  const revoked = await adminPost("/api/admin/brand-partners", { op: "revoke", email: PARTNER });
+  check("brand: staff revoke the partner and the Clerk account is deleted", revoked.status === 200 && revoked.body?.account === "deleted",
+    JSON.stringify(revoked.body));
+  check("brand: a revoked partner's still-live token is refused at once (403)",
+    (await req("/api/brand/whoami", { headers: bearerOf(partnerTok) })).status === 403);
+  check("brand: a revoked partner cannot submit (403)",
+    (await jsonPost("/api/brand-interest", brandForm, bearerOf(partnerTok))).status === 403);
+  const gone = await adminBearer({ email: PARTNER }).then(() => false, () => true);
+  check("brand: the revoked partner has no Clerk account left", gone);
 }
 
 // The email itself cannot be posted through an HTTP route, so it is rendered

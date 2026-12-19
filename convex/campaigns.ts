@@ -590,7 +590,7 @@ export const sendOneOff = internalMutation({
     text: v.string(),
     dedupeKey: v.string(),
     contactId: v.optional(v.id("contacts")),
-    kind: v.optional(v.union(v.literal("campaign"), v.literal("crm_reply"))),
+    kind: v.optional(v.union(v.literal("campaign"), v.literal("crm_reply"), v.literal("brand_access"))),
   },
   handler: async (ctx, a) => {
     const from = process.env.EMAIL_FROM;

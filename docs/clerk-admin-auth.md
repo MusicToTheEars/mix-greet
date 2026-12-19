@@ -5,10 +5,10 @@ uses a shared password. Operators sign in with a one-time code emailed to them
 (Clerk), and every admin call is checked server-side in Convex against an email
 allowlist.
 
-`/brand-interest` is **not** part of this. It is a questionnaire emailed to
-outside brand partners who have no account here, so it keeps its own shared
-`BRAND_PASSWORD`. That password's token only opens `POST /api/brand-interest`
-and is refused by every `/api/admin/*` route.
+`/brand-interest` (the brand partner questionnaire) uses the same Clerk
+sign-in with a different allowlist: brand partners that staff add on
+`/partnerships`, plus everyone on `ADMIN_EMAILS`. The old shared
+`BRAND_PASSWORD` is gone (2026-12-18). See "Brand partners" below.
 
 ## How it works
 
@@ -26,6 +26,52 @@ and is refused by every `/api/admin/*` route.
 4. `GET /api/admin/whoami` lets a page confirm it before showing the office. A
    signed-in account that is not on the list sees "This account is not
    authorized" and a Sign out button.
+
+## Brand partners (`/brand-interest`)
+
+1. Staff open `/partnerships` > **Brand access** and add a partner by email
+   (name and company optional). `POST /api/admin/brand-partners`
+   `{op:"add"}` runs `requireAdmin`, then `convex/brandPartners.ts`:
+   - creates the partner's Clerk user through the Clerk Backend API
+     (`POST /v1/users`, `skip_password_requirement`), or reuses an existing one.
+     This matters: the instance is Restricted, and a pending invitation is not
+     an account, so an invited-only address gets "Couldn't find your account".
+   - writes a `brandPartners` row (email trimmed + lowercased, clerkUserId,
+     addedBy, addedAt).
+   - optionally emails them the link (same Resend path and `emailSends` ledger
+     as a CRM reply, kind `brand_access`). Without `RESEND_API_KEY`/`EMAIL_FROM`
+     the add still succeeds and the panel says the email was not sent.
+2. The partner opens `/brand-interest`, signs in with that address and the
+   emailed code. The page uses the same `/admin-auth.js` loader with
+   `whoamiPath: '/api/brand/whoami'`.
+3. `requireBrandAccess()` (`convex/auth.ts`) guards `GET /api/brand/whoami` and
+   `POST /api/brand-interest`: verified email on `ADMIN_EMAILS` or an active
+   `brandPartners` row passes; no token 401; anyone else 403; a failed lookup
+   is 403. Each submission stores `submittedBy` = the signed-in email (from the
+   token, never the body). A partner token is 403 at every `/api/admin/*`
+   route.
+4. **Revoke** stamps `revokedAt`/`revokedBy` (the row stays as a record) and
+   deletes the partner's Clerk user, unless the address is on `ADMIN_EMAILS`.
+   The table is read on every request, so a revoked partner is refused at once
+   even with a token still in hand. Re-adding the address reactivates the row
+   and creates a fresh account.
+
+`CLERK_SECRET_KEY` on Convex must belong to the same Clerk instance as
+`CLERK_JWT_ISSUER_DOMAIN` (the add refuses a dev key against a production
+issuer and the reverse).
+
+### Seeding existing partners at cut-over
+
+Nobody is granted automatically. `brandPartners:seedFromExisting` (internal,
+deploy-key only) collects addresses from past questionnaire submissions and CRM
+contacts tagged `brand-interest`, skipping admins and anyone who already has a
+row (active or revoked). It is an action, not a mutation, because each grant
+also needs a Clerk account.
+
+    npx convex run brandPartners:seedFromExisting '{"dryRun":true}'    # list only (default)
+    npx convex run brandPartners:seedFromExisting '{"dryRun":false}'   # grant + create accounts
+
+No notification email is sent by the seed.
 
 ## Clerk application
 
@@ -46,7 +92,8 @@ enough.
 |---|---|---|
 | `CLERK_JWT_ISSUER_DOMAIN` | Convex | Clerk Frontend API URL (dev above; prod `https://clerk.<custom domain>`) |
 | `ADMIN_EMAILS` | Convex | `scetch@academix.la,lawrenceberment@gmail.com` (comma-separated, case-insensitive) |
-| `BRAND_PASSWORD` | Convex | unchanged, still guards `/brand-interest` |
+| `CLERK_SECRET_KEY` | Convex | Secret key of the SAME Clerk instance as the issuer (prod `sk_live_...`). Creates/deletes brand partner accounts. Unset = staff cannot add partners (the questionnaire gate still works for existing rows and admins). |
+| `BRAND_PASSWORD` | Convex | **retired 2026-12-18**: delete after cut-over |
 | `ADMIN_PASSWORD` | Convex | **retired**: delete after cut-over |
 
 The publishable key is not an env var: it is in `/admin-auth.js`
@@ -73,6 +120,25 @@ not usable. Use `mixandgreet.com` (Clerk's Frontend API lands on
 5. Delete `ADMIN_PASSWORD` from Convex prod. The `adminSessions` table is no
    longer used; drop it from `convex/schema.ts` once it is empty.
 
+### Brand partner cut-over (branch `feat/clerk-brand-partners`)
+
+Admin pages are already live on Clerk production. This moves `/brand-interest`
+off `BRAND_PASSWORD`:
+
+1. Set `CLERK_SECRET_KEY` (production `sk_live_...` for `clerk.mixandgreet.com`)
+   on Convex prod `good-labrador-980`. It must exist before the first add.
+2. Deploy the backend from this branch (`scripts/deploy.sh`) and merge the
+   branch to `main` (Netlify deploys the pages) back to back: the old page
+   posts to `/api/brand/gate`, which the new backend no longer has, and the new
+   page calls `/api/brand/whoami`, which the old backend does not have.
+3. Dry-run the seed (above), decide who gets access, then add them from
+   `/partnerships` (or run the seed with `dryRun:false`).
+4. Smoke test: signed out `/brand-interest` shows the sign-in; an added partner
+   signs in and sees the form; an unlisted account sees "not authorized".
+5. Delete `BRAND_PASSWORD` from Convex prod. `brandSessions` and
+   `adminLoginAttempts` are retired; drop them from `convex/schema.ts` once
+   empty.
+
 ## Scripts
 
 `scripts/backfill-social-cards.mjs`, `scripts/verify-rsvp.mjs` and
@@ -82,4 +148,6 @@ not usable. Use `mixandgreet.com` (Clerk's Frontend API lands on
 Clerk Backend API. `scripts/e2e-invite-flow.sh` reads the dev keys from
 `.env.local` (`clerk env pull --app app_3Ncu01yr8NDWBXVvvwYColmsCF1 --instance dev`)
 and expects the Clerk test users `mg-admin+clerk_test@example.com` and
-`mg-outsider+clerk_test@example.com` to exist.
+`mg-outsider+clerk_test@example.com` to exist. Its step 27 adds, uses, revokes
+and deletes the brand partner `mg-partner+clerk_test@example.com` on the dev
+instance.

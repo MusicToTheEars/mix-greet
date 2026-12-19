@@ -1,8 +1,11 @@
-/* Back-office sign-in: Clerk email code, checked server-side.
+/* Clerk email-code sign-in, checked server-side. The one Clerk loader on the
+ * site.
  *
- * Used by admin.html, crm.html, partnerships.html and checkin.html. NOT by
- * brand-interest.html, which is for outside brand partners and keeps its own
- * shared password.
+ * Used by admin.html, crm.html, partnerships.html and checkin.html (the back
+ * office, allowlist ADMIN_EMAILS, checked at /api/admin/whoami) and by
+ * brand-interest.html (outside brand partners, allowlist = the brandPartners
+ * table staff manage on /partnerships plus ADMIN_EMAILS, checked at
+ * /api/brand/whoami via the `whoamiPath` option).
  *
  * How it fits together:
  *   1. Clerk JS (pinned exact version, from the CDN) signs the operator in
@@ -94,7 +97,9 @@
   var cfg = null;        // what the page passed to init()
   var state = 'loading'; // loading | signed-out | denied | admin | error
   var adminEmail = '';
+  var role = '';         // what the whoami endpoint said, e.g. "admin" | "partner"
   var mountedIn = null;
+  function place() { return (cfg && cfg.place) || 'back office'; }
 
   function el(tag, cls, text) {
     var n = document.createElement(tag);
@@ -104,14 +109,16 @@
   }
 
   // Builds the gate's contents once: a slot for Clerk's sign-in, the
-  // "not authorized" panel, and a line for errors.
-  function buildGate(gate, title) {
+  // "not authorized" panel, and a line for errors. A falsy title leaves the
+  // heading to the page.
+  function buildGate(gate, title, deniedHint) {
     gate.textContent = '';
-    gate.appendChild(el('h2', null, title));
+    if (title) gate.appendChild(el('h2', null, title));
     var slot = el('div', 'mg-signin'); slot.id = 'mg-signin';
     var denied = el('div', 'mg-denied'); denied.id = 'mg-denied'; denied.hidden = true;
     denied.appendChild(el('p', 'msg', 'This account is not authorized.'));
     var who = el('p', 'msg'); who.id = 'mg-denied-who'; denied.appendChild(who);
+    if (deniedHint) denied.appendChild(el('p', 'msg', deniedHint));
     var out = el('button', 'btn', 'Sign out'); out.type = 'button'; out.id = 'mg-signout';
     out.addEventListener('click', function () { api.signOut(); });
     denied.appendChild(out);
@@ -191,17 +198,19 @@
         if (c.session.status && c.session.status !== 'active') return;
         var token = await withTimeout(c.session.getToken({ template: JWT_TEMPLATE }), 15000);
         if (!token) { show('error', 'Could not get a sign-in token. Check the connection and reload.'); return; }
-        var r = await withTimeout(fetch(cfg.apiBase + '/api/admin/whoami', { headers: { authorization: 'Bearer ' + token } }), 15000);
+        var r = await withTimeout(fetch(cfg.apiBase + (cfg.whoamiPath || '/api/admin/whoami'), { headers: { authorization: 'Bearer ' + token } }), 15000);
         if (r.ok) {
-          adminEmail = ((await r.json().catch(function () { return {}; })).email) || '';
+          var me = await r.json().catch(function () { return {}; });
+          adminEmail = me.email || '';
+          role = me.role || '';
           if (state !== 'admin') show('admin');
           return;
         }
         var email = (c.user.primaryEmailAddress && c.user.primaryEmailAddress.emailAddress) || '';
         if (r.status === 403) { show('denied', email ? 'Signed in as ' + email + '.' : ''); return; }
-        show('error', 'The back office did not accept this sign-in (' + r.status + '). Sign out and try again.');
+        show('error', 'The ' + place() + ' did not accept this sign-in (' + r.status + '). Sign out and try again.');
       } catch (_) {
-        show('error', 'Could not reach the back office. Try again in a minute.');
+        show('error', 'Could not reach the ' + place() + '. Try again in a minute.');
       } finally {
         checking = null;
         if (again) { again = false; evaluate(); }
@@ -211,10 +220,14 @@
   }
 
   var api = {
-    /* opts: { apiBase, gate, title, onAdmin(email), onLocked(state), signInSlot() } */
+    /* opts: { apiBase, gate, title, onAdmin(email), onLocked(state), signInSlot(),
+               whoamiPath   server check, default '/api/admin/whoami'
+               place        noun for error copy, default 'back office'
+               deniedHint   extra line under "This account is not authorized." }
+       title: undefined = 'Team access'; '' or false = no heading. */
     init: function (opts) {
       cfg = opts;
-      ui = buildGate(opts.gate, opts.title || 'Team access');
+      ui = buildGate(opts.gate, opts.title === undefined ? 'Team access' : opts.title, opts.deniedHint);
       cfg.gate.hidden = false;
       loadClerk()
         .then(function (c) {
@@ -256,13 +269,14 @@
 
     signOut: function () {
       var c = window.Clerk;
-      adminEmail = '';
+      adminEmail = ''; role = '';
       return (c ? c.signOut({ redirectUrl: window.location.href }) : Promise.resolve()).then(function () { show('signed-out'); });
     },
 
     mountSignInIn: mountSignIn,
     get state() { return state; },
-    get email() { return adminEmail; }
+    get email() { return adminEmail; },
+    get role() { return role; }
   };
 
   window.MGAuth = api;

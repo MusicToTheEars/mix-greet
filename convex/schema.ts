@@ -282,6 +282,9 @@ export default defineSchema({
       // everything else so a reply shows up on the contact's timeline next to
       // the thing it was replying to.
       v.literal("crm_reply"),
+      // "You can now open the partnership questionnaire": sent to a brand
+      // partner when staff add them on /partnerships.
+      v.literal("brand_access"),
     ),
     status: v.union(
       v.literal("queued"),
@@ -390,15 +393,40 @@ export default defineSchema({
   })
     .index("by_email", ["email"]),
 
-  // Brand-side gate sessions for /brand-interest. Deliberately NOT adminSessions:
-  // the two passwords guard different things, and a brand that is handed the
-  // questionnaire password must never end up holding a token the back office
-  // would honour. Separate table, separate validator, no shared row shape.
+  // RETIRED 2026-12: /brand-interest used to trade a shared BRAND_PASSWORD for
+  // a 12h token stored here. Brand partners now sign in with Clerk and are
+  // checked against brandPartners below, so nothing reads or writes this table.
+  // The definition stays only so a push does not trip on rows left from the old
+  // password sessions; drop it once the table is empty.
   brandSessions: defineTable({
     token: v.string(),
     expiresAt: v.number(),
   })
     .index("by_token", ["token"]),
+
+  // Who may open /brand-interest. Staff add a partner by email on
+  // /partnerships; that also creates the person's Clerk account (a restricted
+  // Clerk instance has no self sign-up, and a pending invitation is not an
+  // account), so the partner can sign in with an emailed code straight away.
+  //
+  // The server check is "verified Clerk email is an ACTIVE row here, or is on
+  // ADMIN_EMAILS". Revoking stamps revokedAt rather than deleting, so the list
+  // keeps a record of who had access and who took it away; re-adding the same
+  // address clears it again.
+  brandPartners: defineTable({
+    email: v.string(), // trimmed + lowercased; the join key
+    name: v.optional(v.string()),
+    company: v.optional(v.string()),
+    // The Clerk user created (or found) for this address on the Clerk instance
+    // the deployment trusts. Cleared when the row is revoked and the account is
+    // deleted.
+    clerkUserId: v.optional(v.string()),
+    addedBy: v.string(), // admin email, or "seed" for the cut-over backfill
+    addedAt: v.number(),
+    revokedAt: v.optional(v.number()),
+    revokedBy: v.optional(v.string()),
+  })
+    .index("by_email", ["email"]),
 
   // One row per completed Brand Activation & Partnership Interest submission.
   //
@@ -433,6 +461,11 @@ export default defineSchema({
       v.literal("reviewed"),
       v.literal("archived"),
     ),
+    // The verified Clerk email of whoever was signed in when this was sent.
+    // Usually the same as `email`, but the form lets a partner name a different
+    // contact, and this is the record of whose access was used. Optional only
+    // because rows from the BRAND_PASSWORD era have no signed-in identity.
+    submittedBy: v.optional(v.string()),
     // Kept for triage only. No dedupe key: a brand may legitimately submit
     // twice — a second, better-considered answer is a signal, not a mistake —
     // so the write path never rejects on a repeat address.
@@ -450,19 +483,10 @@ export default defineSchema({
   })
     .index("by_token", ["token"]),
 
-  // Failed-login counters for the one remaining password gate,
-  // POST /api/brand/gate (BRAND_PASSWORD, keys prefixed "brand:"). The old
-  // /api/admin/login route is gone (the back office uses Clerk); its old
-  // "ip:..." / "global" rows simply age out. *.convex.site is a public origin,
-  // so without this the gate is an unlimited guessing oracle.
-  //
-  // Two kinds of row, same shape, told apart by `key`:
-  //   "ip:<x-forwarded-for>" — per-caller, the tight budget
-  //   "global"               — every failure everywhere, the backstop, because
-  //                            x-forwarded-for is spoofable and a spray across
-  //                            forged values would never fill one client bucket
-  // Rows are deleted on success and lazily pruned once their window lapses, so
-  // the table stays proportional to attackers rather than to traffic.
+  // RETIRED 2026-12: failed-login counters for the old password gates
+  // (/api/admin/login, then /api/brand/gate). Both now sign in with Clerk, so
+  // nothing reads or writes this table. Kept only so a push does not trip on
+  // leftover rows; drop it once the table is empty.
   adminLoginAttempts: defineTable({
     key: v.string(),
     windowStart: v.number(), // ms epoch; the window this count belongs to
@@ -477,8 +501,7 @@ export default defineSchema({
   // guessable-secret protected — an invite slug is printed in every link — so
   // without a ceiling the only limit on them is how fast somebody can loop.
   //
-  // Same two-row shape as adminLoginAttempts, and for the same reason: a
-  // per-caller budget keyed on x-forwarded-for, plus a global backstop, because
+  // A per-caller budget keyed on x-forwarded-for, plus a global backstop, because
   // that header is the only caller identity a Convex httpAction can see and it
   // is trivially forged. Unlike the login table there is no lockout — the
   // window simply has to lapse — because these are things real guests do, and a

@@ -93,7 +93,22 @@
 .bi-facts dd{color:var(--text-soft);overflow-wrap:anywhere}
 /* On a phone the right-aligned column is a second ragged edge two words wide.
    It goes under the company and reads as one block. */
+/* ---- brand access (who may open /brand-interest) ----------------------------
+   Same card vocabulary as the leads below: field ground, 2px rule, no shadow.
+   One row per partner, the address first because it is the thing that signs
+   in. Revoked rows are shown only on request and read as filed (dashed). */
+#bp-list{display:flex;flex-direction:column;gap:8px;margin-top:16px}
+.bp{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+  background:var(--field);border:2px solid var(--surface-line);border-radius:var(--radius);padding:10px 14px}
+.bp.off{background:var(--surface);border-style:dashed}
+.bp-id{flex:1 1 240px;min-width:0}
+.bp-mail{display:block;font-size:14px;font-weight:700;color:var(--text);overflow-wrap:anywhere}
+.bp-meta{margin-top:2px;font-size:12px;color:var(--text-muted);overflow-wrap:anywhere}
+.bp-add .check{margin-top:14px}
+.bp-add .btn{margin-top:16px}
+
 @media (max-width:560px){
+  .bp-add .row{grid-template-columns:1fr}
   .bi-side{align-items:flex-start;text-align:left;flex:1 1 100%}
   .bi-ctl{align-items:stretch}
   .office-bar{align-items:stretch}
@@ -136,6 +151,44 @@
       <a class="btn ghost" href="/crm">Contacts &amp; campaigns &#8594;</a>
     </div>
 
+    <!-- Brand access. Who may open /brand-interest: each partner signs in there
+         with a code emailed to the address added here. Adding creates their
+         sign-in account; revoking deletes it (unless the address is also on
+         ADMIN_EMAILS) and the questionnaire refuses them at once. -->
+    <div class="panel" id="bp-panel">
+      <div class="head"><h2>Brand access</h2><span class="count" id="bp-count"></span></div>
+
+      <form class="bp-add" id="bp-form" novalidate>
+        <label for="bp-email">Partner email</label>
+        <input type="email" id="bp-email" maxlength="200" autocomplete="off" required placeholder="name@brand.com">
+        <div class="row">
+          <div>
+            <label for="bp-name">Name (optional)</label>
+            <input type="text" id="bp-name" maxlength="120" autocomplete="off">
+          </div>
+          <div>
+            <label for="bp-company">Company (optional)</label>
+            <input type="text" id="bp-company" maxlength="160" autocomplete="off">
+          </div>
+        </div>
+        <div class="check">
+          <input type="checkbox" id="bp-notify" checked>
+          <label for="bp-notify">Email them a link to the questionnaire</label>
+        </div>
+        <button class="btn" id="bp-add" type="submit">Add partner</button>
+      </form>
+      <p class="msg" id="bp-msg" hidden></p>
+
+      <div class="bi-bar">
+        <div class="check">
+          <input type="checkbox" id="bp-revoked">
+          <label for="bp-revoked">Show revoked</label>
+        </div>
+      </div>
+      <div id="bp-list"></div>
+      <p class="hint">A partner signs in at <a href="/brand-interest" target="_blank" rel="noopener">/brand-interest</a> with the address added here and a one-time code sent to it; there is no password. Adding someone creates their sign-in account straight away. <b>Revoke</b> takes access away immediately and deletes that sign-in account, except for back-office staff, who keep theirs. Back-office staff can always open the questionnaire and do not need to be listed.</p>
+    </div>
+
     <!-- Brand Activation & Partnership Interest. A submission used to exist in
          exactly two places: a row in a table, and one alert email. An inbox is
          not a pipeline, so the second brand to write in while the first one is
@@ -157,8 +210,8 @@
       </div>
 
       <!-- Every card in here is built by brandCard() with textContent. This
-           form is public and unauthenticated, so its answers are attacker text
-           until proven otherwise and none of it is ever handed to innerHTML. -->
+           form is filled in by outside partners, so its answers are untrusted
+           text and none of it is ever handed to innerHTML. -->
       <div id="brand-list"></div>
       <p class="msg" id="brand-msg" hidden></p>
       <p class="hint">Submissions from the partnership questionnaire at <a href="/brand-interest" target="_blank" rel="noopener">/brand-interest</a>, newest first. Mark one <b>Reviewed</b> once somebody has answered it and <b>Archived</b> once it is closed or dead; archived leads stay in the table and in the CSV, they just stop filling this list. The CSV is every submission with one column per question, multi-select answers joined with a semicolon so an answer never splits into two columns. The person behind a submission also has a contact record on <a href="/crm">the CRM page</a>, where the same answers appear on their timeline.</p>
@@ -184,6 +237,7 @@
 // clicking through from /admin.html does not ask for a sign-in a second time.
 const API_BASE = 'https://good-labrador-980.convex.site';
 const BRAND = API_BASE + '/api/admin/brand-interest';
+const PARTNERS = API_BASE + '/api/admin/brand-partners';
 
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => {
@@ -332,6 +386,10 @@ function brandCard(r){
   // brand that skipped the title does not get a line of orphaned separators.
   const person = [r.contact, r.title].filter(Boolean).join(' · ');
   if (person) who.appendChild(el('div', 'bi-meta', person));
+  // Whose partner access sent it, when that is not the reply-to address.
+  if (r.submittedBy && r.submittedBy !== r.email) {
+    who.appendChild(el('div', 'bi-meta', 'Signed in as ' + r.submittedBy));
+  }
   if (r.email) {
     // A lead is answered by replying to it, so the address is a link rather
     // than a string to retype. The scheme is written here and the address is
@@ -475,6 +533,119 @@ async function loadBrand(){
 
 $('brand-archived').addEventListener('change', renderBrand);
 
+// --- brand access (who may open /brand-interest) -------------------------------
+let partners = [];
+
+function bpMsg(text, kind){
+  const m = $('bp-msg');
+  m.className = 'msg' + (kind ? ' ' + kind : '');
+  m.textContent = text;
+  m.hidden = !text;
+}
+
+async function partnersPost(body){
+  const r = await fetch(PARTNERS, {
+    method: 'POST',
+    headers: await MGAuth.headers({'content-type': 'application/json'}),
+    body: JSON.stringify(body)
+  });
+  if (MGAuth.handle(r.status)) throw new Error('auth');
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok || out.error) throw new Error(out.error || 'request failed');
+  return out;
+}
+
+function partnerRow(p){
+  const row = el('div', 'bp' + (p.revokedAt ? ' off' : ''));
+  const id = el('div', 'bp-id');
+  id.appendChild(el('span', 'bp-mail', p.email));
+  const who = [p.name, p.company].filter(Boolean).join(' · ');
+  if (who) id.appendChild(el('div', 'bp-meta', who));
+  id.appendChild(el('div', 'bp-meta', p.revokedAt
+    ? 'Revoked ' + brandWhen(p.revokedAt) + (p.revokedBy ? ' by ' + p.revokedBy : '')
+    : 'Added ' + brandWhen(p.addedAt) + (p.addedBy ? ' by ' + p.addedBy : '')));
+  row.appendChild(id);
+  if (p.revokedAt) {
+    row.appendChild(el('span', 'badge', 'Revoked'));
+  } else {
+    const b = el('button', 'mini danger', 'Revoke');
+    b.type = 'button';
+    b.setAttribute('aria-label', 'Revoke access for ' + p.email);
+    b.addEventListener('click', () => revokePartner(p, b));
+    row.appendChild(b);
+  }
+  return row;
+}
+
+function renderPartners(){
+  const box = $('bp-list');
+  box.textContent = '';
+  const active = partners.filter(p => !p.revokedAt);
+  const shown = $('bp-revoked').checked ? partners : active;
+  const revoked = partners.length - active.length;
+  $('bp-count').textContent = active.length + (active.length === 1 ? ' partner' : ' partners')
+    + (revoked ? ' · ' + revoked + ' revoked' : '');
+  shown.forEach(p => box.appendChild(partnerRow(p)));
+  if (!shown.length) box.appendChild(el('p', 'msg', 'No brand partners yet. Add one above and they can sign in to the questionnaire straight away.'));
+}
+
+async function loadPartners(){
+  $('bp-count').textContent = 'loading…';
+  try {
+    const data = await apiGet(PARTNERS);
+    partners = (data && data.partners) || [];
+    renderPartners();
+  } catch(e) {
+    $('bp-count').textContent = '';
+    if (e.message !== 'auth') bpMsg('Could not load brand partners: ' + e.message, 'err');
+  }
+}
+
+async function revokePartner(p, btn){
+  if (!confirm('Revoke questionnaire access for ' + p.email + '? They lose access at once.')) return;
+  btn.disabled = true;
+  try {
+    const out = await partnersPost({ op: 'revoke', email: p.email });
+    bpMsg('Revoked ' + p.email + (out.account === 'deleted' ? '. Their sign-in account was deleted.'
+      : out.account === 'kept_admin' ? '. They are back-office staff, so their sign-in account was kept.' : '.'), 'ok');
+    await loadPartners();
+  } catch(e) {
+    btn.disabled = false;
+    if (e.message !== 'auth') bpMsg('Could not revoke ' + p.email + ': ' + e.message, 'err');
+  }
+}
+
+$('bp-revoked').addEventListener('change', renderPartners);
+
+$('bp-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const email = $('bp-email').value.trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { bpMsg("Enter the partner's email address.", 'err'); $('bp-email').focus(); return; }
+  const btn = $('bp-add');
+  btn.disabled = true;
+  bpMsg('Adding ' + email + '…');
+  try {
+    const out = await partnersPost({
+      op: 'add', email,
+      name: $('bp-name').value.trim(),
+      company: $('bp-company').value.trim(),
+      notify: $('bp-notify').checked
+    });
+    const what = out.status === 'already_active' ? ' already had access.'
+      : out.status === 'reactivated' ? ' has access again.' : ' can now sign in to the questionnaire.';
+    const mail = out.notified === 'sent' ? ' Email sent.'
+      : out.notified && out.notified !== 'not requested' ? ' Email ' + out.notified + '; send them the link yourself.' : '';
+    bpMsg(out.email + what + mail, 'ok');
+    $('bp-form').reset();
+    $('bp-notify').checked = true;
+    await loadPartners();
+  } catch(err) {
+    if (err.message !== 'auth') bpMsg('Could not add ' + email + ': ' + err.message, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $('brand-refresh').addEventListener('click', async e => {
   const b = e.currentTarget;
   b.disabled = true;
@@ -510,7 +681,7 @@ MGAuth.init({
   apiBase: API_BASE,
   gate: $('gate'),
   title: 'Team access',
-  onAdmin: () => { $('office').hidden = false; loadBrand(); },
+  onAdmin: () => { $('office').hidden = false; loadPartners(); loadBrand(); },
   onLocked: lockOffice,
 });
 </script>
